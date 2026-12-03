@@ -33,7 +33,6 @@ jobs:
       - name: Build server binary
         shell: bash
         env:
-          XMAKE_GLOBALDIR: /data
           XMAKE_ROOT: y
         run: |
           xmake f -m release --root -y
