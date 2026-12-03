@@ -7,6 +7,7 @@
 #ifndef _SIGNAL_NEGOTIATION_H_
 #define _SIGNAL_NEGOTIATION_H_
 
+#include <chrono>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -94,6 +95,16 @@ class SignalNegotiation {
   void SetSessionRecovery(SessionRecovery* recovery) { recovery_ = recovery; }
   std::shared_ptr<DeviceAuthLimiter> AuthLimiter() const { return device_auth_limiter_; }
 
+  // Server-side account gate: a deployment is account-gated while at least one
+  // account exists (cached for a few seconds). Connections are only marked
+  // verified after a successful login whose account credentials passed.
+  bool AccountsEnabled() const;
+  bool IsAccountVerified(websocketpp::connection_hdl hdl) const;
+  // True when both endpoints belong to the same account (password-free
+  // control). Controller id may be a C- clone; the base id is used.
+  bool SameAccountControl(const std::string& controller_user_id,
+                          const std::string& target_id) const;
+
  private:
   struct PasswordChangeResult {
     std::string password_fingerprint;
@@ -171,6 +182,14 @@ class SignalNegotiation {
   void AddLoginCapabilities(websocketpp::connection_hdl hdl, const json& request, json& reply);
   bool ConfirmDelivery(const DeliveryKey& key, websocketpp::connection_hdl host,
                        const std::string& delivery_id);
+  // Application-worker owned: per-connection account verification state.
+  void MarkAccountVerified(websocketpp::connection_hdl hdl);
+  void ApplyAccountGate(websocketpp::connection_hdl hdl, const json& request,
+                        const std::string& device_id, json& message);
+  std::map<websocketpp::connection_hdl, bool,
+           std::owner_less<websocketpp::connection_hdl>> account_verified_;
+  mutable int account_cache_count_ = -1;
+  mutable std::chrono::steady_clock::time_point account_cache_time_{};
   SessionRecovery* recovery_ = nullptr;
 };
 

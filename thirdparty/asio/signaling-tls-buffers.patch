@@ -16,28 +16,28 @@
 +++ b/asio/include/asio/ssl/detail/impl/engine.ipp
 @@ -51,7 +51,8 @@
  #endif // defined(SSL_MODE_RELEASE_BUFFERS)
-
+ 
    ::BIO* int_bio = 0;
 -  ::BIO_new_bio_pair(&int_bio, 0, &ext_bio_, 0);
 +  ::BIO_new_bio_pair(&int_bio, transport_buffer_size,
 +      &ext_bio_, transport_buffer_size);
    ::SSL_set_bio(ssl_, int_bio, int_bio);
  }
-
+ 
 @@ -69,7 +70,8 @@
  #endif // defined(SSL_MODE_RELEASE_BUFFERS)
-
+ 
    ::BIO* int_bio = 0;
 -  ::BIO_new_bio_pair(&int_bio, 0, &ext_bio_, 0);
 +  ::BIO_new_bio_pair(&int_bio, transport_buffer_size,
 +      &ext_bio_, transport_buffer_size);
    ::SSL_set_bio(ssl_, int_bio, int_bio);
  }
-
+ 
 --- a/asio/include/asio/ssl/detail/stream_core.hpp
 +++ b/asio/include/asio/ssl/detail/stream_core.hpp
 @@ -33,18 +33,14 @@
-
+ 
  struct stream_core
  {
 -  // According to the OpenSSL documentation, this is the buffer size that is
@@ -69,3 +69,4 @@
        input_buffer_(asio::buffer(input_buffer_space_))
    {
      pending_read_.expires_at(neg_infin());
+ 

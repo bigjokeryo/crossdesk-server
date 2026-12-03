@@ -85,6 +85,16 @@ struct RetentionCleanupResult {
   bool more = false;
 };
 
+// Server-side account. Accounts are created by the admin console; a
+// deployment with at least one account requires every signaling login to be
+// bound to an account (password or an already-bound device) before the
+// device counts as online or may use any interface beyond login.
+struct AccountInfo {
+  std::string username;
+  int64_t created_at = 0;
+  std::vector<std::string> device_ids;
+};
+
 class DeviceDBManager {
  public:
   enum class OpenMode { ReadWrite, ReadOnly };
@@ -218,6 +228,28 @@ class DeviceDBManager {
   bool SetUserDevices(const std::string& user_id,
                       const std::vector<std::string>& device_ids);
   std::vector<std::string> GetUserDevices(const std::string& user_id);
+
+  // ---- Server-side accounts -------------------------------------------------
+  // A deployment becomes account-gated the moment the first account exists.
+  // All writers take the DB mutex; read paths are for the signaling worker.
+  bool CreateAccount(const std::string& username, const std::string& password);
+  bool DeleteAccount(const std::string& username);
+  bool ResetAccountPassword(const std::string& username,
+                            const std::string& password);
+  std::optional<std::string> VerifyAccount(const std::string& username,
+                                           const std::string& password);
+  int CountAccounts();
+  std::vector<AccountInfo> ListAccounts();
+  std::vector<std::string> GetAccountDevices(const std::string& username);
+  // nullopt: device unknown or unbound. Caller strips the C- clone prefix.
+  std::optional<std::string> GetAccountOfDevice(const std::string& device_id);
+  // Binds the device to the account (replacing any prior binding). The
+  // account must exist. Returns false when the device is unknown.
+  bool BindAccountDevice(const std::string& device_id,
+                         const std::string& username);
+  bool UnbindAccountDevice(const std::string& device_id);
+  // DeleteAccount (above) also unbinds the account's devices. A device removed
+  // from the database drops its binding through a trigger.
 
  private:
   void InitDB();

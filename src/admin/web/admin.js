@@ -49,6 +49,28 @@
       "Unable to load or update risk controls. Refresh and retry.": "风控数据加载或更新失败，请刷新后重试。",
       "Ends at {time}": "到期时间：{time}",
 
+      'Accounts': '账号管理',
+      'Server account login. After accounts exist, devices must log in with an account before they appear online or can use the signaling service.': '服务端账号登录。创建账号后，设备需先通过账号登录才会显示在线并可使用信令服务。',
+      'Create account': '创建账号',
+      'Username': '用户名',
+      'Password': '密码',
+      'Bound devices': '绑定设备',
+      'Created': '创建时间',
+      'Account list': '账号列表',
+      'No accounts yet': '暂无账号',
+      'Username: 3-32 lowercase letters, digits, dots, underscores or dashes. Password: 8-128 characters with both letters and digits.': '用户名：3-32 位小写字母、数字、点、下划线或短横线。密码：8-128 位，需同时包含字母和数字。',
+      'Invalid account name or password.': '账号名或密码不符合要求。',
+      'This account already exists.': '该账号已存在。',
+      'This account does not exist.': '该账号不存在。',
+      'Unable to load or update accounts. Refresh and retry.': '账号加载或更新失败，请刷新后重试。',
+      'Account created.': '账号已创建。',
+      'Password reset.': '密码已重置。',
+      'Account deleted.': '账号已删除。',
+      'Reset password': '重置密码',
+      'Delete': '删除',
+      'New password for {username}:': '请输入 {username} 的新密码：',
+      'Delete account {username}? Its devices will be unbound.': '删除账号 {username}？其设备将被解绑。',
+
       'Announcements': '公告管理',
       'New announcement': '新建公告', 'Edit announcement': '编辑公告',
       'Published announcements reach all clients. Editing or republishing makes them unread again.': '公告发布后下发到所有客户端。修改或重新发布后，客户端会重新显示为未读。',
@@ -292,8 +314,8 @@
     const dashboardNav = document.getElementById('dashboard-nav');
     const pagePath = window.location.pathname.replace(/\/$/, '');
     const currentPage = pagePath === '/admin/risk' ? 'risk' : pagePath === '/admin/announcements' ? 'announcements' : pagePath === '/admin/data' ? 'data'
-      : pagePath === '/admin/about' ? 'about' : 'overview';
-    const pageLabels = {risk: 'Risk controls', overview: 'Overview', data: 'Data management', about: 'About', announcements: 'Announcements'};
+      : pagePath === '/admin/accounts' ? 'accounts' : pagePath === '/admin/about' ? 'about' : 'overview';
+    const pageLabels = {risk: 'Risk controls', overview: 'Overview', data: 'Data management', about: 'About', announcements: 'Announcements', accounts: 'Accounts'};
 
     function updateDocumentTitle() {
       const title = loginView.classList.contains('hidden') ? pageLabels[currentPage] : 'Admin Login';
@@ -347,6 +369,7 @@
       setMessage('dashboard-error', '');
       updateDocumentTitle();
       if (currentPage === 'announcements') loadAnnouncements();
+      if (currentPage === 'accounts') loadAccounts();
       if (currentPage === 'risk') { loadRisk(); if (!listTimer) listTimer = setInterval(loadRisk, 5000); }
       if (currentPage === 'overview') {
         refreshLists();
@@ -1630,6 +1653,102 @@
       riskSearchTimer = setTimeout(() => { riskOffset = 0; loadRisk(); }, 250);
     });
     for (const id of ['filter-scope', 'filter-kind']) riskElement(id).addEventListener('change', () => { ++riskSerial; riskOffset = 0; loadRisk(); });
+
+    const accountsElement = id => document.getElementById(`accounts-${id}`);
+    let accountsItems = [], accountsSerial = 0, accountsBusy = false, accountsLoading = false;
+    async function accountsRequest(url, options = {}) {
+      const response = await fetch(url, {...options, credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(12000)});
+      if (response.status === 401) { showLogin(''); throw new Error('unauthorized'); }
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'accounts_unavailable');
+      return result;
+    }
+    function renderAccounts() {
+      const rows = accountsElement('rows');
+      rows.replaceChildren();
+      for (const item of accountsItems) {
+        const row = document.createElement('tr');
+        const name = document.createElement('td'); name.textContent = item.username; row.append(name);
+        const devices = document.createElement('td'); devices.className = 'muted';
+        devices.textContent = item.devices.length ? item.devices.join(', ') : '—'; row.append(devices);
+        const created = document.createElement('td');
+        created.textContent = new Date(item.created_at * 1000).toLocaleString(locale()); row.append(created);
+        const actions = document.createElement('td');
+        const reset = document.createElement('button');
+        reset.type = 'button'; reset.textContent = t('Reset password');
+        reset.disabled = accountsBusy;
+        reset.addEventListener('click', () => {
+          const password = prompt(t('New password for {username}:', {username: item.username}));
+          if (password == null) return;
+          mutateAccount({action: 'reset', username: item.username, password});
+        });
+        const remove = document.createElement('button');
+        remove.type = 'button'; remove.className = 'danger'; remove.textContent = t('Delete');
+        remove.disabled = accountsBusy;
+        remove.addEventListener('click', () => {
+          if (!confirm(t('Delete account {username}? Its devices will be unbound.', {username: item.username}))) return;
+          mutateAccount({action: 'delete', username: item.username});
+        });
+        actions.append(reset, remove); row.append(actions); rows.append(row);
+      }
+      accountsElement('empty').classList.toggle('hidden', accountsItems.length > 0);
+    }
+    function accountsError(error) {
+      const messages = {invalid_account: 'Invalid account name or password.',
+        account_exists: 'This account already exists.',
+        account_not_found: 'This account does not exist.'};
+      setMessage('accounts-error', messages[error.message] || 'Unable to load or update accounts. Refresh and retry.');
+    }
+    async function loadAccounts() {
+      if (currentPage !== 'accounts' || document.hidden || !loginView.classList.contains('hidden') || accountsBusy) return;
+      if (accountsLoading) return;
+      const serial = ++accountsSerial; accountsLoading = true;
+      try {
+        const data = await accountsRequest('/api/admin/accounts');
+        if (serial !== accountsSerial || !loginView.classList.contains('hidden')) return;
+        accountsItems = data.accounts;
+        setMessage('accounts-error', '');
+        renderAccounts();
+      } catch (error) { if (serial === accountsSerial) { accountsError(error); renderAccounts(); } }
+      finally { accountsLoading = false; }
+    }
+    async function mutateAccount(body) {
+      if (accountsBusy) return;
+      accountsBusy = true; ++accountsSerial;
+      accountsElement('form').querySelectorAll('button,input').forEach(element => element.disabled = true);
+      renderAccounts(); setMessage('accounts-error', ''); setMessage('accounts-status', '');
+      try {
+        const session = await accountsRequest('/api/admin/data-session');
+        const headers = {'Content-Type': 'application/json', 'X-CrossDesk-CSRF': session.csrf_token};
+        if (body.action === 'create') {
+          await accountsRequest('/api/admin/accounts', {method: 'POST', headers, body: JSON.stringify({username: body.username, password: body.password})});
+          accountsElement('username').value = ''; accountsElement('password').value = '';
+          setMessage('accounts-status', 'Account created.');
+        } else if (body.action === 'reset') {
+          await accountsRequest(`/api/admin/accounts/${encodeURIComponent(body.username)}/password`, {method: 'POST', headers, body: JSON.stringify({password: body.password})});
+          setMessage('accounts-status', 'Password reset.');
+        } else {
+          await accountsRequest(`/api/admin/accounts/${encodeURIComponent(body.username)}`, {method: 'DELETE', headers});
+          setMessage('accounts-status', 'Account deleted.');
+        }
+        if (!loginView.classList.contains('hidden')) return;
+      } catch (error) { if (loginView.classList.contains('hidden')) accountsError(error); }
+      finally {
+        accountsBusy = false;
+        accountsElement('form').querySelectorAll('button,input').forEach(element => element.disabled = false);
+        renderAccounts(); loadAccounts();
+      }
+    }
+    accountsElement('form').addEventListener('submit', event => {
+      event.preventDefault();
+      const username = accountsElement('username').value.toLowerCase().trim();
+      const password = accountsElement('password').value;
+      const nameOk = /^[a-z0-9_.-]{3,32}$/.test(username);
+      const passwordOk = password.length >= 8 && password.length <= 128 && /[a-z]/i.test(password) && /[0-9]/.test(password);
+      if (!nameOk || !passwordOk) { accountsError({message: 'invalid_account'}); return; }
+      mutateAccount({action: 'create', username, password});
+    });
+    accountsElement('refresh').addEventListener('click', loadAccounts);
 
     dataElement('query-form').addEventListener('submit', queryDeviceData);
     for (const id of ['device-id', 'request-ref']) dataElement(id).addEventListener('input', () => resetDeviceData(false));

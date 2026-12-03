@@ -48,7 +48,28 @@ bool IsAdminPagePath(std::string path) {
   if (!path.empty() && path.back() == '/') path.pop_back();
   return path == "/admin" || path == "/admin/overview" ||
          path == "/admin/data" || path == "/admin/about" ||
-         path == "/admin/announcements" || path == "/admin/risk";
+         path == "/admin/announcements" || path == "/admin/risk" ||
+         path == "/admin/accounts";
+}
+
+// Server-side account credentials. Usernames are normalized to lowercase
+// before validation; passwords must mix letters and digits.
+bool ValidAccountUsername(const std::string& username) {
+  if (username.size() < 3 || username.size() > 32) return false;
+  return std::all_of(username.begin(), username.end(), [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '.' || c == '-';
+  });
+}
+
+bool ValidAccountPassword(const std::string& password) {
+  if (password.size() < 8 || password.size() > 128) return false;
+  bool letter = false, digit = false;
+  for (const unsigned char c : password) {
+    if (std::isalpha(c)) letter = true;
+    else if (std::isdigit(c)) digit = true;
+  }
+  return letter && digit;
 }
 
 int HexValue(char ch) {
@@ -378,6 +399,11 @@ AdminHttpResponse AdminController::Handle(const AdminHttpRequest& request) {
 
   if (path == "/api/admin/risk") return HandleRiskControl(request);
 
+  if (path == "/api/admin/accounts" ||
+      path.rfind("/api/admin/accounts/", 0) == 0) {
+    return HandleAccounts(request);
+  }
+
   if (NotificationService::IsAdminRoute(path)) {
     if (!notifications_) return ErrorResponse(503, "notifications_unavailable");
     if (request.method == "POST") {
@@ -550,6 +576,88 @@ AdminHttpResponse AdminController::HandleRiskControl(const AdminHttpRequest& req
   }
   LOG_INFO("Admin [{}] risk control [{}] scope [{}] target [{}]", auth_->Username(), action, scope, target);
   return JsonResponse(200, {{"ok", true}, {"target", target}});
+}
+
+AdminHttpResponse AdminController::HandleAccounts(
+    const AdminHttpRequest& request) {
+  if (!db_ || !auth_) return ErrorResponse(503, "accounts_unavailable");
+  const std::string path = ResourcePath(request.resource);
+  constexpr char kPrefix[] = "/api/admin/accounts/";
+
+  if (path == "/api/admin/accounts" && request.method == "GET") {
+    const int count = db_->CountAccounts();
+    json accounts = json::array();
+    for (const auto& info : db_->ListAccounts()) {
+      accounts.push_back({{"username", info.username},
+                          {"created_at", info.created_at},
+                          {"devices", info.device_ids}});
+    }
+    return JsonResponse(200, {{"enabled", count > 0}, {"accounts", accounts}});
+  }
+
+  if (request.method != "POST" && request.method != "DELETE")
+    return ErrorResponse(405, "method_not_allowed");
+  const auto token = AdminAuth::ExtractCookie(request.cookie, kSessionCookieName);
+  if (!auth_->ValidateCsrf(token, request.csrf_token))
+    return ErrorResponse(403, "invalid_csrf");
+
+  // POST /api/admin/accounts  {username, password}
+  if (path == "/api/admin/accounts" && request.method == "POST") {
+    if (request.content_type != "application/json" &&
+        request.content_type != "application/json; charset=utf-8")
+      return ErrorResponse(415, "json_required");
+    if (request.body.size() > 2048) return ErrorResponse(413, "request_too_large");
+    const auto body = json::parse(request.body, nullptr, false);
+    if (!body.is_object() || !body.contains("username") ||
+        !body["username"].is_string() || !body.contains("password") ||
+        !body["password"].is_string())
+      return ErrorResponse(400, "invalid_json");
+    auto username = body["username"].get<std::string>();
+    const auto password = body["password"].get<std::string>();
+    std::transform(username.begin(), username.end(), username.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!ValidAccountUsername(username) || !ValidAccountPassword(password))
+      return ErrorResponse(400, "invalid_account");
+    if (!db_->CreateAccount(username, password))
+      return ErrorResponse(409, "account_exists");
+    LOG_INFO("Admin [{}] created account [{}]", auth_->Username(), username);
+    return JsonResponse(200, {{"ok", true}});
+  }
+
+  if (path.rfind(kPrefix, 0) != 0) return ErrorResponse(404, "not_found");
+  const std::string suffix = "/password";
+  if (request.method == "POST" && path.size() > suffix.size() &&
+      path.rfind(suffix, path.size() - suffix.size()) == path.size() - suffix.size()) {
+    std::string username = path.substr(std::string(kPrefix).size(),
+                                       path.size() - std::string(kPrefix).size() - suffix.size());
+    if (!ValidAccountUsername(username)) return ErrorResponse(400, "invalid_account");
+    if (request.content_type != "application/json" &&
+        request.content_type != "application/json; charset=utf-8")
+      return ErrorResponse(415, "json_required");
+    if (request.body.size() > 2048) return ErrorResponse(413, "request_too_large");
+    const auto body = json::parse(request.body, nullptr, false);
+    if (!body.is_object() || !body.contains("password") ||
+        !body["password"].is_string())
+      return ErrorResponse(400, "invalid_json");
+    const auto password = body["password"].get<std::string>();
+    if (!ValidAccountPassword(password)) return ErrorResponse(400, "invalid_account");
+    if (!db_->ResetAccountPassword(username, password))
+      return ErrorResponse(404, "account_not_found");
+    LOG_INFO("Admin [{}] reset password of account [{}]", auth_->Username(), username);
+    return JsonResponse(200, {{"ok", true}});
+  }
+
+  if (request.method == "DELETE") {
+    const std::string username = path.substr(std::string(kPrefix).size());
+    if (username.empty() || username.find('/') != std::string::npos ||
+        !ValidAccountUsername(username))
+      return ErrorResponse(400, "invalid_account");
+    if (!db_->DeleteAccount(username)) return ErrorResponse(404, "account_not_found");
+    LOG_INFO("Admin [{}] deleted account [{}]", auth_->Username(), username);
+    return JsonResponse(200, {{"ok", true}});
+  }
+
+  return ErrorResponse(405, "method_not_allowed");
 }
 
 AdminHttpResponse AdminController::HandleAdminPage() {

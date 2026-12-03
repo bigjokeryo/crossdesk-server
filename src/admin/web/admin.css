@@ -32,8 +32,16 @@
 .risk-pager { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 16px 20px; border-top: 1px solid var(--border); }
 .risk-pager div { display: flex; gap: 8px; }
 #risk-status:not(:empty) { color: #087f78; margin-top: 12px; font-size: 13px; }
-@media (max-width: 1050px) { .risk-fields { grid-template-columns: 1fr 2fr 1fr; } .risk-fields label:nth-child(4) { grid-column: span 2; } }
-@media (max-width: 600px) { .risk-summary { gap: 8px; } .risk-summary .panel { padding: 12px; flex-direction: column; align-items: flex-start; font-size: 11px; } .risk-fields { grid-template-columns: 1fr; } .risk-fields label:nth-child(4) { grid-column: auto; } .risk-add { padding: 16px; } }
+.accounts-add { padding: 20px; margin-bottom: 20px; }
+.accounts-fields { display: grid; grid-template-columns: 200px minmax(220px, 1.4fr) auto; align-items: end; gap: 12px; margin-top: 16px; }
+.accounts-fields label { display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--muted); }
+.accounts-fields input { width: 100%; color: #202d3d; }
+.accounts-table { min-width: 720px; }
+.accounts-table td { vertical-align: middle; padding-top: 13px; padding-bottom: 13px; }
+.accounts-table button { min-height: 32px; font-size: 12px; padding: 5px 10px; white-space: nowrap; margin-right: 8px; }
+#accounts-status:not(:empty) { color: #087f78; margin-top: 12px; font-size: 13px; }
+@media (max-width: 1050px) { .risk-fields { grid-template-columns: 1fr 2fr 1fr; } .risk-fields label:nth-child(4) { grid-column: span 2; } .accounts-fields { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 600px) { .risk-summary { gap: 8px; } .risk-summary .panel { padding: 12px; flex-direction: column; align-items: flex-start; font-size: 11px; } .risk-fields { grid-template-columns: 1fr; } .risk-fields label:nth-child(4) { grid-column: auto; } .risk-add { padding: 16px; } .accounts-fields { grid-template-columns: 1fr; } .accounts-add { padding: 16px; } }
 .announcement-list-panel, .announcement-editor { padding: 20px; }
 .announcement-editor { display: flex; flex-direction: column; gap: 10px; }
 .announcement-editor textarea { width: 100%; resize: vertical; font: inherit; border: 1px solid #cbd5e1; border-radius: 7px; padding: 12px; }

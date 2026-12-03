@@ -409,15 +409,21 @@ bool SignalNegotiation::login_user(websocketpp::connection_hdl hdl,
   const auto connection = hdl.lock();
   if (!connection) return false;
   if (!transmission_manager_->GetUserId(hdl).empty()) {
-    send_msg_(hdl, {{"type", "login"},
-                    {"user_id", ""},
-                    {"status", "fail"},
-                    {"reason", "Already authenticated"}});
-    return false;
+    // 账号闸门开启且本连接尚未通过账号校验时，允许同一连接重新登录
+    // （例如补交账号密码）。其余情况维持原有 "Already authenticated" 行为。
+    if (!(AccountsEnabled() && !IsAccountVerified(hdl))) {
+      send_msg_(hdl, {{"type", "login"},
+                      {"user_id", ""},
+                      {"status", "fail"},
+                      {"reason", "Already authenticated"}});
+      return false;
+    }
+    transmission_manager_->ReleaseUserSession(hdl);
   }
   // 服务端连接授权码：启用后每次登录（含 device_key 与 reconnect_token）
   // 都必须在顶层提供匹配的 server_auth_code，否则拒绝。
-  if (!auth_code_config_.Accepts(j)) {
+  // 一旦服务端创建了账号，登录鉴权改由账号体系承担，授权码不再检查。
+  if (!AccountsEnabled() && !auth_code_config_.Accepts(j)) {
     send_msg_(hdl, {{"type", "login"},
                     {"user_id", ""},
                     {"status", "fail"},
@@ -535,6 +541,7 @@ void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
 
 void SignalNegotiation::ForgetSignalingHandle(websocketpp::connection_hdl hdl) {
   receipt_hosts_.erase(hdl);
+  account_verified_.erase(hdl);
 }
 
 bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
@@ -637,6 +644,7 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
     }
     AddLoginCapabilities(hdl, j, message);
     AddLoginIceConfig(message, j, ret_host_id);
+    ApplyAccountGate(hdl, j, ret_host_id, message);
     send_msg_(hdl, message);
   } else {
     const auto device_id = host_id.substr(2);
@@ -660,10 +668,117 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
     if (!verified_login_key.empty()) message["device_key_version"] = 1;
     AddLoginCapabilities(hdl, j, message);
     AddLoginIceConfig(message, j, host_id);
+    ApplyAccountGate(hdl, j, device_id, message);
     send_msg_(hdl, message);
   }
 
   return true;
+}
+
+// ---- Server-side account gate ------------------------------------------------
+
+namespace {
+
+// C- clone identities are registered under their base device id.
+std::string BaseDeviceId(std::string id) {
+  if (id.rfind("C-", 0) == 0) id = id.substr(2);
+  return id;
+}
+
+}  // namespace
+
+bool SignalNegotiation::AccountsEnabled() const {
+  const auto now = std::chrono::steady_clock::now();
+  if (account_cache_count_ >= 0 &&
+      now - account_cache_time_ < std::chrono::seconds(5)) {
+    return account_cache_count_ > 0;
+  }
+  const int count =
+      device_db_manager_ ? device_db_manager_->CountAccounts() : 0;
+  account_cache_count_ = count;
+  account_cache_time_ = now;
+  return count > 0;
+}
+
+bool SignalNegotiation::IsAccountVerified(
+    websocketpp::connection_hdl hdl) const {
+  const auto it = account_verified_.find(hdl);
+  return it != account_verified_.end() && it->second;
+}
+
+void SignalNegotiation::MarkAccountVerified(websocketpp::connection_hdl hdl) {
+  account_verified_[hdl] = true;
+}
+
+void SignalNegotiation::ApplyAccountGate(websocketpp::connection_hdl hdl,
+                                         const json& request,
+                                         const std::string& device_id,
+                                         json& message) {
+  if (!AccountsEnabled()) {
+    message["account_verified"] = true;
+    return;
+  }
+
+  std::string username;
+  std::string account_password;
+  const auto account = request.find("account");
+  if (account != request.end() && account->is_string())
+    username = account->get<std::string>();
+  const auto password = request.find("account_password");
+  if (password != request.end() && password->is_string())
+    account_password = password->get<std::string>();
+
+  bool verified = false;
+  std::string error;
+  // Devices already bound to an account (persisted from a previous login)
+  // reconnect without resubmitting the account name or password. A device may
+  // switch accounts by supplying credentials for a different one.
+  const auto bound = device_db_manager_->GetAccountOfDevice(device_id);
+  if (username.empty()) {
+    if (bound) {
+      username = *bound;
+      verified = true;
+    } else {
+      error = "REQUIRED";
+    }
+  } else if (bound && *bound == username) {
+    verified = true;
+  } else if (!account_password.empty() &&
+             device_db_manager_->VerifyAccount(username, account_password)) {
+    // Binding must actually persist; a failed write keeps the stale account
+    // and would silently grant same-account control.
+    if (device_db_manager_->BindAccountDevice(device_id, username)) {
+      verified = true;
+    } else {
+      error = "BIND_FAILED";
+    }
+  } else {
+    error = "INVALID";
+  }
+
+  message["account_verified"] = verified;
+  if (!verified) {
+    message["account_error"] = error;
+    LOG_WARN("Device [{}] login rejected by account gate ({})", device_id,
+             error);
+    return;
+  }
+
+  MarkAccountVerified(hdl);
+  message["account_devices"] =
+      device_db_manager_->GetAccountDevices(username);
+}
+
+bool SignalNegotiation::SameAccountControl(
+    const std::string& controller_user_id, const std::string& target_id)
+    const {
+  if (!AccountsEnabled() || controller_user_id.empty() || target_id.empty())
+    return false;
+  const auto controller =
+      device_db_manager_->GetAccountOfDevice(BaseDeviceId(controller_user_id));
+  const auto target = device_db_manager_->GetAccountOfDevice(
+      BaseDeviceId(target_id));
+  return controller && target && *controller == *target;
 }
 
 bool SignalNegotiation::revoke_reconnect_credential(websocketpp::connection_hdl hdl) {
@@ -828,20 +943,27 @@ bool SignalNegotiation::query_user_id_list(websocketpp::connection_hdl hdl,
     send_msg_(hdl, failure);
     return true;
   }
+  auto on_verified = [this, hdl, transmission_id] {
+    std::vector<std::string> user_id_list =
+        transmission_manager_->GetAllUserIdOfTransmission(transmission_id);
+
+    json message = {{"type", "user_id_list"},
+                    {"transmission_id", transmission_id},
+                    {"user_id_list", user_id_list},
+                    {"status", "success"}};
+
+    send_msg_(hdl, message);
+  };
+  // 同账号设备免密：控制器与目标设备绑定同一账号时跳过目标密码校验。
+  if (password.empty() &&
+      SameAccountControl(transmission_manager_->GetUserId(hdl),
+                         transmission_id)) {
+    on_verified();
+    return true;
+  }
   AuthenticateDevice(
       hdl, source_address, transmission_id, password, failure,
-      DeviceAuthLimiter::Operation::MemberQuery, dispatch,
-      [this, hdl, transmission_id] {
-        std::vector<std::string> user_id_list =
-            transmission_manager_->GetAllUserIdOfTransmission(transmission_id);
-
-        json message = {{"type", "user_id_list"},
-                        {"transmission_id", transmission_id},
-                        {"user_id_list", user_id_list},
-                        {"status", "success"}};
-
-        send_msg_(hdl, message);
-      });
+      DeviceAuthLimiter::Operation::MemberQuery, dispatch, on_verified);
 
   return true;
 }
@@ -907,6 +1029,58 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
       return true;
     }
   }
+  auto on_verified = [this, hdl, transmission_id, user_id, request_id] {
+    std::string host_id =
+        transmission_manager_->GetHostIdOfTransmission(transmission_id);
+    websocketpp::connection_hdl host_hdl =
+        transmission_manager_->GetWsHandle(host_id);
+
+    if (host_id.empty() || host_hdl.expired()) {
+      LOG_WARN("Remote [{}] is unavailable, cannot join transmission",
+               transmission_id.c_str());
+      json message = {{"type", "user_join_transmission"},
+                      {"transmission_id", transmission_id},
+                      {"status", "failed"}};
+      SetFailure(message, "REMOTE_UNAVAILABLE", "Remote unavailable");
+      send_msg_(hdl, message);
+      return;
+    }
+
+    const DeliveryKey key{transmission_id, user_id};
+    if (!transmission_manager_->BindGuestToTransmission(
+            user_id, transmission_id, hdl)) {
+      LOG_WARN("Reject connection request without a valid guest binding");
+      return;
+    }
+
+    // Also confirm an existing legacy routing entry restored at startup;
+    // binding that entry does not emit a new session callback.
+    std::string generation;
+    device_db_manager_->StartRemoteControlSession(transmission_id, host_id,
+                                                  user_id, &generation);
+
+    json message = {{"type", "user_join_transmission"},
+                    {"transmission_id", transmission_id},
+                    {"user_id", user_id},
+                    {"status", "success"}};
+
+    deliveries_.erase(key);
+    if (!request_id.empty()) {
+      const auto id = std::to_string(++delivery_sequence_);
+      deliveries_.emplace(key, Delivery{hdl, host_hdl, request_id, id,
+                                         std::chrono::steady_clock::now()});
+      message["delivery_id"] = id;
+    }
+    if (!generation.empty()) message["route_generation"] = generation;
+    if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
+    AddConnectionIceConfig(message, host_id);
+    send_msg_(host_hdl, message);
+  };
+  // 同账号设备免密：控制器与目标设备绑定同一账号时跳过目标密码校验。
+  if (password.empty() && SameAccountControl(user_id, transmission_id)) {
+    on_verified();
+    return true;
+  }
   if (password.empty() && ValidDeviceCredentials(transmission_id, password)) {
     // Older desktops probe with ID@ to open their password dialog. This is
     // not a password guess: never read the target record, spend a credential
@@ -917,54 +1091,7 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
   }
   AuthenticateDevice(
       hdl, source_address, transmission_id, password, failure,
-      DeviceAuthLimiter::Operation::RemoteConnection, dispatch,
-      [this, hdl, transmission_id, user_id, request_id] {
-        std::string host_id =
-            transmission_manager_->GetHostIdOfTransmission(transmission_id);
-        websocketpp::connection_hdl host_hdl =
-            transmission_manager_->GetWsHandle(host_id);
-
-        if (host_id.empty() || host_hdl.expired()) {
-          LOG_WARN("Remote [{}] is unavailable, cannot join transmission",
-                   transmission_id.c_str());
-          json message = {{"type", "user_join_transmission"},
-                          {"transmission_id", transmission_id},
-                          {"status", "failed"}};
-          SetFailure(message, "REMOTE_UNAVAILABLE", "Remote unavailable");
-          send_msg_(hdl, message);
-          return;
-        }
-
-        const DeliveryKey key{transmission_id, user_id};
-        if (!transmission_manager_->BindGuestToTransmission(
-                user_id, transmission_id, hdl)) {
-          LOG_WARN("Reject connection request without a valid guest binding");
-          return;
-        }
-
-        // Also confirm an existing legacy routing entry restored at startup;
-        // binding that entry does not emit a new session callback.
-        std::string generation;
-        device_db_manager_->StartRemoteControlSession(transmission_id, host_id,
-                                                      user_id, &generation);
-
-        json message = {{"type", "user_join_transmission"},
-                        {"transmission_id", transmission_id},
-                        {"user_id", user_id},
-                        {"status", "success"}};
-
-        deliveries_.erase(key);
-        if (!request_id.empty()) {
-          const auto id = std::to_string(++delivery_sequence_);
-          deliveries_.emplace(key, Delivery{hdl, host_hdl, request_id, id,
-                                             std::chrono::steady_clock::now()});
-          message["delivery_id"] = id;
-        }
-        if (!generation.empty()) message["route_generation"] = generation;
-        if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
-        AddConnectionIceConfig(message, host_id);
-        send_msg_(host_hdl, message);
-      });
+      DeviceAuthLimiter::Operation::RemoteConnection, dispatch, on_verified);
 
   return true;
 }

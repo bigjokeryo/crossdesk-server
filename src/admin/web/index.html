@@ -24,6 +24,7 @@
           <a href="/admin/overview" data-page-link="overview" data-i18n="Overview">Overview</a>
           <a href="/admin/data" data-page-link="data" data-i18n="Data management">Data management</a>
           <a href="/admin/risk" data-page-link="risk" data-i18n="Risk controls">Risk controls</a>
+          <a href="/admin/accounts" data-page-link="accounts" data-i18n="Accounts">Accounts</a>
           <a href="/admin/announcements" data-page-link="announcements" data-i18n="Announcements">Announcements</a>
           <a href="/admin/about" data-page-link="about" data-i18n="About">About</a>
         </nav>
@@ -337,6 +338,27 @@
             </div>
             <div class="table-wrap"><table class="risk-table"><thead><tr><th data-i18n="Target">Target</th><th data-i18n="Status">Status</th><th data-i18n="Failures / threshold">Failures / threshold</th><th data-i18n="Remaining wait">Remaining wait</th><th data-i18n="Reason">Reason</th><th data-i18n="Action">Action</th></tr></thead><tbody id="risk-rows"></tbody></table></div>
             <div class="risk-pager"><span id="risk-page-info" class="muted"></span><div><button id="risk-prev" type="button" data-i18n="Previous">Previous</button><button id="risk-next" type="button" data-i18n="Next">Next</button></div></div>
+          </section>
+        </section>
+        <section id="accounts-page" class="hidden" data-page="accounts" aria-labelledby="accounts-title">
+          <div class="page-heading">
+            <div><h1 id="accounts-title" data-i18n="Accounts">Accounts</h1>
+              <p class="section-description" data-i18n="Server account login. After accounts exist, devices must log in with an account before they appear online or can use the signaling service.">Server account login. After accounts exist, devices must log in with an account before they appear online or can use the signaling service.</p></div>
+            <button id="accounts-refresh" type="button" data-i18n="Refresh">Refresh</button>
+          </div>
+          <section class="panel accounts-add" aria-labelledby="accounts-add-title">
+            <h2 id="accounts-add-title" data-i18n="Create account">Create account</h2>
+            <form id="accounts-form" class="accounts-fields">
+              <label><span data-i18n="Username">Username</span><input id="accounts-username" maxlength="32" pattern="[A-Za-z0-9_.\-]+" autocomplete="off" required></label>
+              <label><span data-i18n="Password">Password</span><input id="accounts-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></label>
+              <button id="accounts-create" type="submit" class="primary" data-i18n="Create account">Create account</button>
+            </form>
+            <p class="muted" data-i18n="Username: 3-32 lowercase letters, digits, dots, underscores or dashes. Password: 8-128 characters with both letters and digits.">Username: 3-32 lowercase letters, digits, dots, underscores or dashes. Password: 8-128 characters with both letters and digits.</p>
+            <div id="accounts-status" role="status"></div><div id="accounts-error" class="error" role="alert"></div>
+          </section>
+          <section class="panel" aria-label="Account list" data-i18n-aria-label="Account list">
+            <div class="table-wrap"><table class="accounts-table"><thead><tr><th data-i18n="Username">Username</th><th data-i18n="Bound devices">Bound devices</th><th data-i18n="Created">Created</th><th data-i18n="Action">Action</th></tr></thead><tbody id="accounts-rows"></tbody></table></div>
+            <div id="accounts-empty" class="muted hidden" data-i18n="No accounts yet">No accounts yet</div>
           </section>
         </section>
         <section id="data-page" class="hidden" data-page="data" aria-labelledby="data-title">

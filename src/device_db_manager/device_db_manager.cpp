@@ -23,7 +23,7 @@ std::string ColumnText(sqlite3_stmt* stmt, int column) {
   return text ? reinterpret_cast<const char*>(text) : "";
 }
 
-std::string SqliteExecError(sqlite3* db, char* err_msg) {
+std::string SqliteExecError(sqlite3* db, const char* err_msg) {
   return err_msg ? std::string(err_msg) : std::string(sqlite3_errmsg(db));
 }
 
@@ -406,6 +406,25 @@ void DeviceDBManager::InitDB() {
       "CAST(strftime('%s','now') AS INTEGER) OR NOT EXISTS "
       "(SELECT 1 FROM devices WHERE devices.device_id=device_reconnect_credentials.device_id);",
       "initialize reconnect credentials");
+
+  ExecuteSchemaStatement(db_,
+      "CREATE TABLE IF NOT EXISTS accounts ("
+      "username TEXT PRIMARY KEY,"
+      "password_salt TEXT NOT NULL,"
+      "password_hash TEXT NOT NULL,"
+      "created_at INTEGER NOT NULL"
+      ");"
+      "CREATE TABLE IF NOT EXISTS account_devices ("
+      "device_id TEXT PRIMARY KEY,"
+      "account_username TEXT NOT NULL"
+      ");"
+      "CREATE TRIGGER IF NOT EXISTS account_binding_device_delete "
+      "AFTER DELETE ON devices BEGIN "
+      "DELETE FROM account_devices WHERE device_id=OLD.device_id; END;"
+      "DELETE FROM account_devices WHERE NOT EXISTS "
+      "(SELECT 1 FROM devices "
+      "WHERE devices.device_id=account_devices.device_id);",
+      "initialize server-side accounts");
 
   // Older cleanup retained credentials after deleting their presence. Their
   // offline age is unknown, so start a fallback retention period at migration.
@@ -999,6 +1018,12 @@ bool DeviceDBManager::RemoveDevice(const std::string& device_id) {
   sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
   bool success = (sqlite3_step(stmt) == SQLITE_DONE);
   sqlite3_finalize(stmt);
+  // Drop any account binding together with the device.
+  if (success) {
+    sqlite3_exec(db_,
+                 "DELETE FROM account_devices WHERE device_id = ?;",
+                 nullptr, nullptr, nullptr);
+  }
   return success;
 }
 
@@ -2058,4 +2083,394 @@ std::vector<std::string> DeviceDBManager::GetUserDevices(
   sqlite3_finalize(stmt);
 
   return result;
+}
+
+// ---- Server-side accounts ----------------------------------------------------
+
+namespace {
+
+constexpr const char* kAccountSaltColumn = "password_salt";
+constexpr const char* kAccountHashColumn = "password_hash";
+
+std::optional<DevicePasswordRecord> LoadAccountRecord(sqlite3* db,
+                                                      const std::string& username) {
+  const std::string sql =
+      "SELECT " + std::string(kAccountSaltColumn) + ", " +
+      kAccountHashColumn + " FROM accounts WHERE username = ?;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+  std::optional<DevicePasswordRecord> record;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    DevicePasswordRecord parsed;
+    parsed.salt = ColumnText(stmt, 0);
+    parsed.hash = ColumnText(stmt, 1);
+    if (DevicePassword::IsCurrent(parsed)) {
+      record = std::move(parsed);
+    } else {
+      LOG_WARN("Account {} has an unknown verifier format", username);
+    }
+  }
+  sqlite3_finalize(stmt);
+  return record;
+}
+
+}  // namespace
+
+bool DeviceDBManager::CreateAccount(const std::string& username,
+                                    const std::string& password) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty() || password.empty()) {
+    return false;
+  }
+
+  auto record = DevicePassword::Hash(password);
+  if (!record) {
+    LOG_ERROR("Cannot hash account password for {}", username);
+    return false;
+  }
+
+  sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+
+  sqlite3_stmt* exists_stmt = nullptr;
+  bool exists = false;
+  if (sqlite3_prepare_v2(db_, "SELECT 1 FROM accounts WHERE username = ?;", -1,
+                         &exists_stmt, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(exists_stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    exists = sqlite3_step(exists_stmt) == SQLITE_ROW;
+    sqlite3_finalize(exists_stmt);
+  }
+  if (exists) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  sqlite3_stmt* insert_stmt = nullptr;
+  const std::string insert_sql =
+      "INSERT INTO accounts (username, " +
+      std::string(kAccountSaltColumn) + ", " + kAccountHashColumn +
+      ", created_at) VALUES (?, ?, ?, ?);";
+  bool ok = sqlite3_prepare_v2(db_, insert_sql.c_str(), -1, &insert_stmt,
+                               nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_text(insert_stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(insert_stmt, 2, record->salt.c_str(), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(insert_stmt, 3, record->hash.c_str(), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(insert_stmt, 4, NowSeconds());
+    ok = sqlite3_step(insert_stmt) == SQLITE_DONE;
+    sqlite3_finalize(insert_stmt);
+  }
+  if (!ok) {
+    LOG_ERROR("Failed to create account {}: {}", username,
+              SqliteExecError(db_, sqlite3_errmsg(db_)));
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    LOG_ERROR("Failed to commit account creation: {}", sqlite3_errmsg(db_));
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  LOG_INFO("Account {} created", username);
+  return true;
+}
+
+bool DeviceDBManager::DeleteAccount(const std::string& username) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty()) {
+    return false;
+  }
+
+  sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+
+  sqlite3_stmt* stmt = nullptr;
+  bool ok =
+      sqlite3_prepare_v2(db_, "DELETE FROM accounts WHERE username = ?;", -1,
+                         &stmt, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+  }
+  if (!ok) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  // The account binding rows point at the account, not at the device row, so
+  // they must be removed explicitly when the account disappears.
+  sqlite3_stmt* unbind = nullptr;
+  ok = sqlite3_prepare_v2(
+           db_, "DELETE FROM account_devices WHERE account_username = ?;", -1,
+           &unbind, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_text(unbind, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    ok = sqlite3_step(unbind) == SQLITE_DONE;
+    sqlite3_finalize(unbind);
+  }
+  if (!ok) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  LOG_INFO("Account {} deleted", username);
+  return true;
+}
+
+bool DeviceDBManager::ResetAccountPassword(const std::string& username,
+                                           const std::string& password) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty()) {
+    return false;
+  }
+
+  auto record = DevicePassword::Hash(password);
+  if (!record) {
+    return false;
+  }
+
+  sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+
+  sqlite3_stmt* stmt = nullptr;
+  const std::string sql = "UPDATE accounts SET " +
+                          std::string(kAccountSaltColumn) +
+                          " = ?, " + kAccountHashColumn +
+                          " = ? WHERE username = ?;";
+  bool ok =
+      sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_text(stmt, 1, record->salt.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, record->hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, username.c_str(), -1, SQLITE_TRANSIENT);
+    ok = sqlite3_step(stmt) == SQLITE_DONE &&
+         sqlite3_changes(db_) == 1;
+    sqlite3_finalize(stmt);
+  }
+  if (!ok) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  LOG_INFO("Account {} password reset", username);
+  return true;
+}
+
+std::optional<std::string> DeviceDBManager::VerifyAccount(
+    const std::string& username, const std::string& password) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty()) {
+    return std::nullopt;
+  }
+
+  auto record = LoadAccountRecord(db_, username);
+  if (!record) {
+    return std::nullopt;
+  }
+  if (!DevicePassword::Verify(*record, password)) {
+    return std::nullopt;
+  }
+  return username;
+}
+
+int DeviceDBManager::CountAccounts() {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr) {
+    return 0;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM accounts;", -1, &stmt,
+                         nullptr) != SQLITE_OK) {
+    return 0;
+  }
+  int count = 0;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    count = sqlite3_column_int(stmt, 0);
+  }
+  sqlite3_finalize(stmt);
+  return count;
+}
+
+std::vector<std::string> DeviceDBManager::GetAccountDevices(
+    const std::string& username) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  std::vector<std::string> result;
+  if (db_ == nullptr || username.empty()) {
+    return result;
+  }
+  const char* sql =
+      "SELECT d.device_id FROM account_devices a "
+      "JOIN devices d ON d.device_id = a.device_id "
+      "WHERE a.account_username = ? ORDER BY d.device_id;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return result;
+  }
+  sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    result.push_back(ColumnText(stmt, 0));
+  }
+  sqlite3_finalize(stmt);
+  return result;
+}
+
+std::vector<AccountInfo> DeviceDBManager::ListAccounts() {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  std::vector<AccountInfo> result;
+  if (db_ == nullptr) {
+    return result;
+  }
+
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT username, created_at FROM accounts "
+                    "ORDER BY username COLLATE NOCASE;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return result;
+  }
+
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    AccountInfo info;
+    info.username = ColumnText(stmt, 0);
+    info.created_at = sqlite3_column_int64(stmt, 1);
+
+    const char* device_sql =
+        "SELECT d.device_id, a.account_username FROM account_devices a "
+        "JOIN devices d ON d.device_id = a.device_id "
+        "WHERE a.account_username = ? ORDER BY d.device_id;";
+    sqlite3_stmt* device_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, device_sql, -1, &device_stmt, nullptr) ==
+        SQLITE_OK) {
+      sqlite3_bind_text(device_stmt, 1, info.username.c_str(), -1,
+                        SQLITE_TRANSIENT);
+      while (sqlite3_step(device_stmt) == SQLITE_ROW) {
+        info.device_ids.push_back(ColumnText(device_stmt, 0));
+      }
+      sqlite3_finalize(device_stmt);
+    }
+    result.push_back(std::move(info));
+  }
+  sqlite3_finalize(stmt);
+
+  return result;
+}
+
+std::optional<std::string> DeviceDBManager::GetAccountOfDevice(
+    const std::string& device_id) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || device_id.empty()) {
+    return std::nullopt;
+  }
+  // Controllers (C- ids) never own a devices row, so the binding table is the
+  // single source of truth; RemoveDevice deletes the row together with the
+  // device.
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT account_username FROM account_devices WHERE device_id = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+  std::optional<std::string> account;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    account = ColumnText(stmt, 0);
+  }
+  sqlite3_finalize(stmt);
+  return account;
+}
+
+bool DeviceDBManager::BindAccountDevice(const std::string& device_id,
+                                        const std::string& username) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || device_id.empty() || username.empty()) {
+    return false;
+  }
+
+  sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+
+  // The account must exist. The device may not have a devices row (C-
+  // controllers never register one), so only the binding row is written.
+  sqlite3_stmt* check = nullptr;
+  const char* check_sql =
+      "SELECT COUNT(*) FROM accounts WHERE username = ?;";
+  bool ok = sqlite3_prepare_v2(db_, check_sql, -1, &check, nullptr) ==
+            SQLITE_OK;
+  bool device_known = true;
+  bool account_known = false;
+  if (ok) {
+    sqlite3_bind_text(check, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(check) == SQLITE_ROW) {
+      device_known = true;
+      account_known = sqlite3_column_int(check, 0) > 0;
+    }
+    sqlite3_finalize(check);
+  }
+  if (!ok || !device_known || !account_known) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  // sqlite3_exec cannot bind parameters: the DELETE must be a prepared
+  // statement, otherwise the old row survives and the INSERT hits the UNIQUE
+  // constraint on account_devices.device_id, silently keeping the stale
+  // account binding.
+  sqlite3_stmt* del = nullptr;
+  ok = sqlite3_prepare_v2(db_,
+                          "DELETE FROM account_devices WHERE device_id = ?;",
+                          -1, &del, nullptr) == SQLITE_OK;
+  if (ok) {
+    sqlite3_bind_text(del, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+    ok = sqlite3_step(del) == SQLITE_DONE;
+    sqlite3_finalize(del);
+  }
+  sqlite3_stmt* insert = nullptr;
+  if (ok) {
+    ok = sqlite3_prepare_v2(
+             db_,
+             "INSERT INTO account_devices (device_id, account_username) "
+             "VALUES (?, ?);",
+             -1, &insert, nullptr) == SQLITE_OK;
+    if (ok) {
+      sqlite3_bind_text(insert, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(insert, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+      ok = sqlite3_step(insert) == SQLITE_DONE;
+      sqlite3_finalize(insert);
+    }
+  }
+  if (!ok) {
+    LOG_ERROR("Failed to bind device {} to account {}: {}", device_id,
+              username, SqliteExecError(db_, sqlite3_errmsg(db_)));
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+  return true;
+}
+
+bool DeviceDBManager::UnbindAccountDevice(const std::string& device_id) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || device_id.empty()) {
+    return false;
+  }
+  return sqlite3_exec(db_,
+                      "DELETE FROM account_devices WHERE device_id = ?;",
+                      nullptr, nullptr, nullptr) == SQLITE_OK;
 }

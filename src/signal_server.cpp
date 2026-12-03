@@ -783,6 +783,10 @@ void SignalServer::QueueSessionCleanup(
   ++pending_cleanup_;
   if (!application_worker_->Submit(
           [this, hdl, state] {
+            // 账号闸门：未通过账号校验的连接从不计入在线状态，其断开也不应
+            // 影响设备在线性。ForgetSignalingHandle 会清掉验证状态，需先捕获。
+            const bool account_ok = !signal_negotiation_->AccountsEnabled() ||
+                                    signal_negotiation_->IsAccountVerified(hdl);
             signal_negotiation_->ForgetSignalingHandle(hdl);
             credential_queue_->Cancel(state->id);
             state->pending_messages -= state->deferred_messages.size();
@@ -802,7 +806,7 @@ void SignalServer::QueueSessionCleanup(
             // for that ID.
             const auto id = transmission_manager_->ReleaseUserSession(hdl);
             if (!id.empty()) {
-              presence_manager_->OnLogout(id);
+              if (account_ok) presence_manager_->OnLogout(id);
               signal_negotiation_->OnTemporaryControllerDisconnect(id);
             }
             server_.get_io_service().post([this] {
@@ -1680,6 +1684,12 @@ void SignalServer::ProcessMessage(
       state->valid_signal_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
           Clock::now().time_since_epoch()).count();
     };
+    // 账号闸门：启用账号体系后，未通过账号校验的连接只能使用登录接口，
+    // 其余信令消息一律静默丢弃（不回复、不计入活动）。
+    if (signal_negotiation_->AccountsEnabled() && type != "login" &&
+        !signal_negotiation_->IsAccountVerified(hdl)) {
+      return;
+    }
     if (NotificationService::IsClientMessage(type)) {
       const auto device = transmission_manager_->GetUserId(hdl);
       if (!device.empty() && device.rfind("C-", 0) != 0) {
@@ -1704,7 +1714,10 @@ void SignalServer::ProcessMessage(
             hdl, j, state->source_address, dispatch, [this, hdl, j] {
               session_recovery_->Login(hdl, j);
               const auto id = transmission_manager_->GetUserId(hdl);
-              if (presence_manager_ && !id.empty())
+              // 账号闸门：未通过账号校验的设备不计入在线状态。
+              if (presence_manager_ && !id.empty() &&
+                  (!signal_negotiation_->AccountsEnabled() ||
+                   signal_negotiation_->IsAccountVerified(hdl)))
                 presence_manager_->OnLogin(id, id, hdl);
             });
         break;
