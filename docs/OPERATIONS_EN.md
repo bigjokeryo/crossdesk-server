@@ -120,6 +120,14 @@ Configure these options in `.env` and recreate the signaling container:
 | `CROSSDESK_AUTH_SOURCE_PER_MINUTE` | `60` | Starts per verified controller ID or unverified IP per minute, 1–6000; unverified clients share NAT quotas |
 | `CROSSDESK_AUTH_TIMEOUT_SECONDS` | `600` | Maximum accepted authentication lifetime, 15–900 seconds |
 | `CROSSDESK_ANNOUNCEMENT_INTERVAL_MS` | `250` | Minimum interval between catalog pages or legacy notifications, 10–60000 ms. The default sends up to four per second. Each v2 page contains up to 32 metadata entries. Reconnects with a current catalog skip the queue. |
+| `CROSSDESK_AUTH_CODE_ENABLED` | empty (off) | Server-wide connection authorization code switch; `1`/`true`/`on` (case-insensitive) enables it |
+| `CROSSDESK_AUTH_CODE` | empty | The code itself, 1–256 characters without NUL; enabling with an invalid/empty code aborts startup |
+
+### Server-wide connection authorization code
+
+When `CROSSDESK_AUTH_CODE_ENABLED` is set to `1`/`true`/`on`, every `login_user` request (including temporary identities, signed device-key logins and `reconnect_token` reconnects) must carry a top-level `server_auth_code` string equal to `CROSSDESK_AUTH_CODE`. Otherwise the server replies with `status: "fail"`, `error_code: "AUTH_CODE_INVALID"` and `reason: "Remote unavailable"`. The check happens before registration/password verification and does not consume authentication quotas. Codes are compared in constant time via SHA-256 digests and must be 1–256 characters with no NUL. Enabling the switch without a valid code fails startup, so set the code in `.env` before enabling it. With the switch off, no check is performed and existing clients/tests behave as before. The code is a shared admission credential for all clients: distribute it only to trusted clients and keep it confidential; combine it with TLS and connection limits as needed.
+
+Permanent passwords may be 8–64 characters and must contain an uppercase letter, a lowercase letter and a digit; the legacy 6-character alphanumeric temporary password remains accepted. Both are updated through the same `change_password` endpoint.
 
 Identity peers opt in at login with `announcement_sync_version=2`. Matching `catalog_id` and `catalog_revision` values skip announcement traffic on reconnect. Devices with missing or outdated catalogs share the publication queue. Each page carries titles, timestamps, IDs and item revisions. Opening a detail requests the published body by ID and revision. Older clients continue to use the paged list.
 

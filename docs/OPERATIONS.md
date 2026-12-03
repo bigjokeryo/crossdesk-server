@@ -135,6 +135,14 @@ CLI 每次启动／新建连接发送 `{"type":"login","user_id":"cli"}`。成�
 | `CROSSDESK_AUTH_SOURCE_PER_MINUTE` | `60` | 每个已验证控制端 ID／未验证 IP 每分钟启动认证数，1–6000；未验证客户端共享 NAT 额度 |
 | `CROSSDESK_AUTH_TIMEOUT_SECONDS` | `600` | 接纳后的最大认证期限，15–900 秒 |
 | `CROSSDESK_ANNOUNCEMENT_INTERVAL_MS` | `250` | 公告队列两次发送之间的最短间隔，10–60000 毫秒。默认每秒最多发送 4 个目录分片或旧版变更通知。新版每片最多 32 条，缓存有效的重连设备直接跳过队列。 |
+| `CROSSDESK_AUTH_CODE_ENABLED` | 空（关闭） | 服务端连接授权码开关；`1`/`true`/`on`（大小写不敏感）开启，其他值关闭 |
+| `CROSSDESK_AUTH_CODE` | 空 | 授权码本身，1–256 字符且不含 NUL；开启时为空或非法会拒绝启动 |
+
+### 服务端连接授权码
+
+开启 `CROSSDESK_AUTH_CODE_ENABLED`（`1`/`true`/`on`）后，所有 `login_user` 请求（包括临时身份、设备密钥签名登录及 `reconnect_token` 重连）都必须在 JSON **顶层**携带与 `CROSSDESK_AUTH_CODE` 完全一致的 `server_auth_code` 字符串，否则返回 `status: "fail"`、`error_code: "AUTH_CODE_INVALID"` 和 `reason: "Remote unavailable"`；该检查在进入设备注册／密码校验之前执行，不消耗认证额度。授权码以 SHA-256 摘要做常量时间比较，且只接受 1–256 字符、无 NUL 的值。开启开关但未设置合法授权码时服务启动失败（`.env` 中应先设好授权码再开启）。关闭开关时不做任何检查，现有客户端与测试行为不变。授权码是全体客户端共享的准入凭据，应仅分发给可信客户端并妥善保管，必要时配合 TLS 与连接数限制使用。
+
+永久密码可从 8–64 位，须同时包含大写字母、小写字母和数字；原有的 6 位纯字母数字临时密码继续兼容，两类密码均通过同一 `change_password` 接口更新。
 
 新版设备在身份登录时携带 `announcement_sync_version=2` 及本机完整目录的 `catalog_id` 和 `catalog_revision`。两项匹配时没有后续公告流量。目录缺失或落后时，设备进入与公开公告变更共用的队列。每个分片只包含标题、时间、ID 和单条版本。用户打开详情时按 ID 和版本读取仍公开的正文。旧客户端继续使用分页接口。
 

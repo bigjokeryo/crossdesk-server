@@ -7,6 +7,10 @@ CROSSDESK_SERVER_PORT=${CROSSDESK_SERVER_PORT:-9090}
 #   ADMIN_USERNAME and ADMIN_PASSWORD
 # If both are set, crossdesk-server enables /admin on the HTTPS port. The
 # values are inherited by the server process below.
+# Optional server-wide connection authorization code:
+#   CROSSDESK_AUTH_CODE_ENABLED (1/true/on) and CROSSDESK_AUTH_CODE
+# Both are inherited by the server process; enabling with an empty/invalid
+# code aborts startup. Clients must send a matching "server_auth_code" field.
 
 is_uint() {
   [[ "$1" =~ ^[0-9]+$ ]]

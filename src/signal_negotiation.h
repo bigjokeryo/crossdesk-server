@@ -24,6 +24,17 @@
 using nlohmann::json;
 class SessionRecovery;
 
+// 服务端连接授权码配置。默认关闭，保持现有部署和测试行为不变。
+struct AuthCodeConfig {
+  bool enabled = false;
+  std::string code;
+
+  // 从环境变量读取配置；启用但码为空或非法时抛 std::invalid_argument。
+  static AuthCodeConfig FromEnvironment();
+  // 顶层 server_auth_code 是否匹配；未启用时直接通过。
+  bool Accepts(const json& request) const;
+};
+
 class SignalNegotiation {
  public:
   // Run computation on a credential worker; run its returned continuation on
@@ -39,7 +50,8 @@ class SignalNegotiation {
       std::shared_ptr<TurnCredentialIssuer> turn_credential_issuer = nullptr,
       std::shared_ptr<IceServerConfigIssuer> ice_config_issuer = nullptr,
       std::shared_ptr<DeviceAuthLimiter> device_auth_limiter = nullptr,
-      size_t source_credential_limit = 60);
+      size_t source_credential_limit = 60,
+      AuthCodeConfig auth_code_config = AuthCodeConfig{});
   ~SignalNegotiation();
 
   void SetSendMsgCallback(
@@ -127,6 +139,7 @@ class SignalNegotiation {
   std::shared_ptr<TurnCredentialIssuer> turn_credential_issuer_;
   std::shared_ptr<IceServerConfigIssuer> ice_config_issuer_;
   std::shared_ptr<DeviceAuthLimiter> device_auth_limiter_;
+  AuthCodeConfig auth_code_config_;
   CredentialWorkLimiter credential_work_limiter_;
   struct LoginChallenge {
     std::string id, public_key, nonce;

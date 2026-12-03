@@ -67,6 +67,10 @@ In the desktop client, open **Settings → General → Self-Hosted Config**, ent
 
 [Certificate files, trust commands, and platform setup](docs/DEPLOYMENT_EN.md#clients)
 
+### Server-wide connection authorization code
+
+To restrict which clients may log in, set `CROSSDESK_AUTH_CODE_ENABLED=on` in `.env`, generate `CROSSDESK_AUTH_CODE` (1–256 characters, e.g. `openssl rand -hex 32`), and recreate the container. When enabled, every login request (including reconnect) must carry a matching top-level `server_auth_code` JSON field; enabling with an empty or invalid code aborts startup. If unset or `CROSSDESK_AUTH_CODE_ENABLED` is anything other than `1`/`true`/`on`, the feature stays off and existing clients need no changes.
+
 <a id="admin"></a>
 
 ## Admin dashboard

@@ -115,6 +115,15 @@ class DeviceDBManager {
   bool CommitPassword(const std::string& device_id,
                       const DevicePasswordRecord& expected,
                       const DevicePasswordRecord& replacement);
+  // The permanent password coexists with the temporary one. expected==empty
+  // record (salt/hash both empty) means "set the first permanent password";
+  // replacement may be empty to clear it, otherwise it must be a current
+  // record. The commit is a CAS against expected.
+  std::optional<DevicePasswordRecord> ReadPermanentPassword(
+      const std::string& device_id);
+  bool CommitPermanentPassword(const std::string& device_id,
+                               const DevicePasswordRecord& expected,
+                               const DevicePasswordRecord& replacement);
   DeviceCredential RegisterDevice(const std::string& kind,
                                   const std::string& password,
                                   const DevicePasswordRecord& record,

@@ -68,6 +68,10 @@ sudo docker compose ps
 
 [证书文件、各系统信任命令与客户端配置](docs/DEPLOYMENT.md#clients)
 
+### 服务端连接授权码
+
+如需限制可登录本服务器的客户端，在 `.env` 中设置 `CROSSDESK_AUTH_CODE_ENABLED=on` 并生成 `CROSSDESK_AUTH_CODE`（1–256 字符，建议 `openssl rand -hex 32`），重建容器后生效。启用后所有登录请求（含重连）必须在 JSON **顶层**携带匹配的 `server_auth_code` 字段；启用但授权码为空或非法会导致启动失败。未配置或 `CROSSDESK_AUTH_CODE_ENABLED` 为 `1`/`true`/`on` 以外的值时功能关闭，现有客户端无需改动。
+
 <a id="admin"></a>
 
 ## 后台管理

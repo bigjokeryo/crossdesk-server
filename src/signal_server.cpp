@@ -218,7 +218,8 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
       });
   signal_negotiation_ = std::make_unique<SignalNegotiation>(
       transmission_manager_, device_db_manager_.get(), nullptr,
-      CreateIceServerConfigIssuer(), nullptr, source_rate);
+      CreateIceServerConfigIssuer(), nullptr, source_rate,
+      AuthCodeConfig::FromEnvironment());
   signal_negotiation_->SetSessionRecovery(session_recovery_.get());
   signal_negotiation_->SetSendMsgCallback(std::bind(&SignalServer::SendMsg,
                                                     this, std::placeholders::_1,

@@ -2,11 +2,15 @@
 #include "controller_identity.h"
 #include "session_recovery.h"
 
+#include <openssl/crypto.h>
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 #include "log.h"
@@ -83,7 +87,107 @@ std::string PasswordFingerprint(const std::string& password) {
   return stream.str();
 }
 
+std::string AuthEnvString(const char* name) {
+  const char* raw = std::getenv(name);
+  return raw ? std::string(raw) : std::string();
+}
+
+bool EnvFlagEnabled(const std::string& value) {
+  std::string lowered;
+  lowered.reserve(value.size());
+  for (unsigned char c : value) {
+    lowered.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return lowered == "1" || lowered == "true" || lowered == "on";
+}
+
+bool ValidAuthCode(const std::string& code) {
+  return !code.empty() && code.size() <= 256 &&
+         code.find('\0') == std::string::npos;
+}
+
+// 常量时间比较：两侧先各自算 SHA-256 得到固定 32 字节摘要，再用
+// CRYPTO_memcmp 比较，避免长度差异与逐字节比较带来的时序泄露。
+bool AuthCodeEqual(const std::string& a, const std::string& b) {
+  unsigned char digest_a[SHA256_DIGEST_LENGTH];
+  unsigned char digest_b[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const unsigned char*>(a.data()), a.size(), digest_a);
+  SHA256(reinterpret_cast<const unsigned char*>(b.data()), b.size(), digest_b);
+  return CRYPTO_memcmp(digest_a, digest_b, SHA256_DIGEST_LENGTH) == 0;
+}
+
+bool IsAsciiUpper(unsigned char c) { return c >= 'A' && c <= 'Z'; }
+bool IsAsciiLower(unsigned char c) { return c >= 'a' && c <= 'z'; }
+bool IsAsciiDigit(unsigned char c) { return c >= '0' && c <= '9'; }
+bool IsAsciiAlnum(unsigned char c) {
+  return IsAsciiUpper(c) || IsAsciiLower(c) || IsAsciiDigit(c);
+}
+
+// 6 位纯字母数字为历史临时密码，保留兼容。
+bool ValidTemporaryPassword(const std::string& password) {
+  if (password.size() != 6 || !DevicePassword::ValidInput(password)) {
+    return false;
+  }
+  return std::all_of(password.begin(), password.end(), [](unsigned char c) {
+    return IsAsciiAlnum(c);
+  });
+}
+
+// 永久密码：8..64 位，至少包含大写、小写和数字各一个。
+bool ValidPermanentPassword(const std::string& password) {
+  if (password.size() < 8 || password.size() > 64 ||
+      !DevicePassword::ValidInput(password)) {
+    return false;
+  }
+  bool upper = false, lower = false, digit = false;
+  for (unsigned char c : password) {
+    if (IsAsciiUpper(c)) upper = true;
+    if (IsAsciiLower(c)) lower = true;
+    if (IsAsciiDigit(c)) digit = true;
+  }
+  return upper && lower && digit;
+}
+
+// "temporary"/"permanent" are strict; an omitted kind keeps the legacy
+// behaviour of accepting either form into the historical temporary slot.
+bool ValidPasswordForKind(const std::string& password,
+                          const std::string& password_kind, bool kind_explicit) {
+  if (!kind_explicit) {
+    return ValidTemporaryPassword(password) || ValidPermanentPassword(password);
+  }
+  return password_kind == "permanent"
+             ? ValidPermanentPassword(password)
+             : ValidTemporaryPassword(password);
+}
+
 }  // namespace
+
+AuthCodeConfig AuthCodeConfig::FromEnvironment() {
+  AuthCodeConfig config;
+  config.enabled = EnvFlagEnabled(AuthEnvString("CROSSDESK_AUTH_CODE_ENABLED"));
+  if (!config.enabled) {
+    return config;
+  }
+  config.code = AuthEnvString("CROSSDESK_AUTH_CODE");
+  if (!ValidAuthCode(config.code)) {
+    throw std::invalid_argument(
+        "CROSSDESK_AUTH_CODE must be 1..256 characters without NUL when "
+        "CROSSDESK_AUTH_CODE_ENABLED is set");
+  }
+  return config;
+}
+
+bool AuthCodeConfig::Accepts(const json& request) const {
+  if (!enabled) {
+    return true;
+  }
+  std::string submitted;
+  if (!GetStringField(request, "server_auth_code", submitted) ||
+      !ValidAuthCode(submitted)) {
+    return false;
+  }
+  return AuthCodeEqual(submitted, code);
+}
 
 SignalNegotiation::SignalNegotiation(
     std::shared_ptr<TransmissionManager> transmission_manager,
@@ -91,7 +195,7 @@ SignalNegotiation::SignalNegotiation(
     std::shared_ptr<TurnCredentialIssuer> turn_credential_issuer,
     std::shared_ptr<IceServerConfigIssuer> ice_config_issuer,
     std::shared_ptr<DeviceAuthLimiter> device_auth_limiter,
-    size_t source_credential_limit)
+    size_t source_credential_limit, AuthCodeConfig auth_code_config)
     : transmission_manager_(transmission_manager),
       device_db_manager_(device_db),
       turn_credential_issuer_(std::move(turn_credential_issuer)),
@@ -103,6 +207,7 @@ SignalNegotiation::SignalNegotiation(
                                      DeviceAuthLimiter::kSourceFailures,
                                      DeviceAuthLimiter::kTargetFailures,
                                      DeviceAuthLimiter::Policy::Exponential)),
+      auth_code_config_(std::move(auth_code_config)),
       credential_work_limiter_(DeviceAuthLimiter::Clock::now,
                                source_credential_limit) {}
 
@@ -229,21 +334,33 @@ void SignalNegotiation::AuthenticateDevice(
     return;
   }
   const auto identity = transmission_manager_->GetUserId(hdl);
-  const auto record = device_db_manager_->ReadPassword(device_id);
+  const auto temp_record = device_db_manager_->ReadPassword(device_id);
+  const auto permanent_record = device_db_manager_->ReadPermanentPassword(device_id);
   RunCredentialWork(
       hdl, source_address, failure,
-      [this, hdl, source_address, device_id, password, record, identity,
+      [this, hdl, source_address, device_id, password, temp_record, permanent_record, identity,
        controller, source_key, pair_key, failure, bind_login_key, operation,
        on_verified = std::move(on_verified)]() -> std::function<void()> {
         std::optional<DevicePasswordRecord> verified;
+        bool permanent_match = false;
         const auto manual = device_db_manager_->PasswordRiskDelay(source_address, controller);
         DeviceAuthLimiter::Result result{false, manual.value_or(1)};
         if (manual && *manual == 0)
           result = device_auth_limiter_->Verify(source_key, pair_key, [&] {
-              verified = DevicePassword::Verify(record, password);
+              // Both credentials coexist: try the permanent slot first, then
+              // the historical temporary slot so either password can log in.
+              // An empty permanent slot has nothing to verify (and Verify on
+              // an empty record is pointless expensive work).
+              if (permanent_record &&
+                  !(permanent_record->salt.empty() &&
+                    permanent_record->hash.empty()))
+                verified = DevicePassword::Verify(permanent_record, password);
+              if (verified) permanent_match = true;
+              else verified = DevicePassword::Verify(temp_record, password);
               return verified.has_value();
             }, operation);
-        return [this, hdl, source_address, device_id, controller, record, identity, verified, result,
+        return [this, hdl, source_address, device_id, controller, temp_record,
+                permanent_record, identity, verified, permanent_match, result,
                 unavailable = !manual,
                 failure = failure, on_verified, bind_login_key]() mutable {
           if (hdl.expired() ||
@@ -257,9 +374,14 @@ void SignalNegotiation::AuthenticateDevice(
               unavailable = !current;
             }
           }
-          if (result.authenticated && record && verified &&
-              device_db_manager_->CommitPassword(device_id, *record,
-                                                 *verified) &&
+          const auto& expected = permanent_match ? permanent_record : temp_record;
+          if (result.authenticated && expected && verified &&
+              !(expected->salt.empty() && expected->hash.empty()) &&
+              (permanent_match
+                   ? device_db_manager_->CommitPermanentPassword(device_id,
+                         *permanent_record, *verified)
+                   : device_db_manager_->CommitPassword(device_id, *temp_record,
+                         *verified)) &&
               (bind_login_key.empty() || device_db_manager_->BindLoginPublicKey(
                   device_id, *verified, bind_login_key))) {
             on_verified();
@@ -291,6 +413,16 @@ bool SignalNegotiation::login_user(websocketpp::connection_hdl hdl,
                     {"user_id", ""},
                     {"status", "fail"},
                     {"reason", "Already authenticated"}});
+    return false;
+  }
+  // 服务端连接授权码：启用后每次登录（含 device_key 与 reconnect_token）
+  // 都必须在顶层提供匹配的 server_auth_code，否则拒绝。
+  if (!auth_code_config_.Accepts(j)) {
+    send_msg_(hdl, {{"type", "login"},
+                    {"user_id", ""},
+                    {"status", "fail"},
+                    {"reason", "Remote unavailable"},
+                    {"error_code", "AUTH_CODE_INVALID"}});
     return false;
   }
 
@@ -1126,17 +1258,31 @@ bool SignalNegotiation::change_password(websocketpp::connection_hdl hdl,
   message["request_id"] = request_id;
   const std::string user_id = transmission_manager_->GetUserId(hdl);
   message["user_id"] = user_id;
+  std::string password_kind = "temporary";
+  bool kind_explicit = false;
+  if (j.contains("password_kind") && !j["password_kind"].is_null()) {
+    if (!GetStringField(j, "password_kind", password_kind) ||
+        (password_kind != "temporary" && password_kind != "permanent")) {
+      message["reason"] = "Invalid password_kind";
+      send_msg_(hdl, message);
+      return true;
+    }
+    kind_explicit = true;
+  }
   std::string new_password;
   if (user_id.empty()) {
     message["reason"] = "Not authenticated";
   } else if (user_id.rfind("C-", 0) == 0 || IsTemporaryControllerId(user_id)) {
     message["reason"] = "Password changes are not allowed for this identity";
   } else if (!GetStringField(j, "new_password", new_password) ||
-             new_password.size() != 6 ||
-             !DevicePassword::ValidInput(new_password)) {
-    message["reason"] = "Password must contain exactly 6 characters";
+             !ValidPasswordForKind(new_password, password_kind, kind_explicit)) {
+    message["reason"] = kind_explicit && password_kind == "permanent"
+        ? "Permanent password must be 8-64 characters with upper, lower and digit"
+        : "Temporary password must be exactly 6 alphanumeric characters";
   } else {
-    const auto cache_key = user_id + "\n" + request_id;
+    // Include the kind in the cache key so the same request ID can address
+    // each slot independently without replaying the other's response.
+    const auto cache_key = request_id + ":" + password_kind + ":" + user_id;
     const auto fingerprint = PasswordFingerprint(new_password);
     {
       std::lock_guard<std::mutex> lock(password_change_mutex_);
@@ -1150,14 +1296,17 @@ bool SignalNegotiation::change_password(websocketpp::connection_hdl hdl,
         return true;
       }
     }
-    const auto record = device_db_manager_->ReadPassword(user_id);
+    const auto permanent = password_kind == "permanent";
+    const auto record = permanent
+        ? device_db_manager_->ReadPermanentPassword(user_id)
+        : device_db_manager_->ReadPassword(user_id);
     RunCredentialWork(
         hdl, source_address, message,
         [this, hdl, user_id, new_password, record, message, cache_key,
-         fingerprint]() -> std::function<void()> {
+         fingerprint, password_kind, permanent]() -> std::function<void()> {
           const auto replacement = DevicePassword::Hash(new_password);
           return [this, hdl, user_id, record, replacement, message = message,
-                  cache_key, fingerprint]() mutable {
+                  cache_key, fingerprint, password_kind, permanent]() mutable {
             if (hdl.expired() ||
                 transmission_manager_->GetUserId(hdl) != user_id)
               return;
@@ -1169,8 +1318,11 @@ bool SignalNegotiation::change_password(websocketpp::connection_hdl hdl,
               else
                 message["reason"] = "Request ID was already used";
             } else if (!record || !replacement ||
-                       !device_db_manager_->CommitPassword(user_id, *record,
-                                                           *replacement)) {
+                       !(permanent
+                             ? device_db_manager_->CommitPermanentPassword(
+                                   user_id, *record, *replacement)
+                             : device_db_manager_->CommitPassword(
+                                   user_id, *record, *replacement))) {
               message["reason"] = "Failed to update password";
             } else {
               message["status"] = "success";
@@ -1182,8 +1334,8 @@ bool SignalNegotiation::change_password(websocketpp::connection_hdl hdl,
                     password_change_result_order_.front());
                 password_change_result_order_.pop_front();
               }
-              LOG_INFO("Authenticated client [{}] changed its device password",
-                       user_id);
+              LOG_INFO("Authenticated client [{}] changed its {} device password",
+                       user_id, password_kind);
             }
             send_msg_(hdl, message);
           };
@@ -1197,10 +1349,11 @@ bool SignalNegotiation::change_password(websocketpp::connection_hdl hdl,
 
 void SignalNegotiation::ForgetPasswordChangeResults(const std::string& device_id) {
   std::lock_guard<std::mutex> lock(password_change_mutex_);
-  const auto prefix = device_id + "\n";
+  const auto suffix = ":" + device_id;
   for (auto it = password_change_result_order_.begin();
        it != password_change_result_order_.end();) {
-    if (it->rfind(prefix, 0) == 0) {
+    if (it->size() >= suffix.size() &&
+        it->compare(it->size() - suffix.size(), suffix.size(), suffix) == 0) {
       password_change_results_.erase(*it);
       it = password_change_result_order_.erase(it);
     } else ++it;

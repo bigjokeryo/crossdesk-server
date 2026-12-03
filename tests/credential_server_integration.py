@@ -49,6 +49,9 @@ class Server:
         self.stream = self.log.open('w')
         env = os.environ.copy()
         env.update(CROSSDESK_ICE_SERVERS='[]', ADMIN_USERNAME='', ADMIN_PASSWORD='')
+        # Authorization code is off by default; explicitly disable it so an
+        # operator's shell environment cannot change legacy fixture behaviour.
+        env.update(CROSSDESK_AUTH_CODE_ENABLED='', CROSSDESK_AUTH_CODE='')
         env.update(CROSSDESK_MAX_CONNECTIONS='8192', CROSSDESK_AUTH_WORKERS='2',
                    CROSSDESK_AUTH_QUEUE_CAPACITY='4096',
                    CROSSDESK_AUTH_SOURCE_CAPACITY='256',
@@ -86,9 +89,12 @@ class Server:
         self.proc = None
 
 
-async def login(ws, identity='', timeout=90):
+async def login(ws, identity='', timeout=90, server_auth_code=None):
     # No retry_after, new capability, or retry logic: old login request/response.
-    await ws.send(json.dumps({'type': 'login', 'user_id': identity}))
+    request = {'type': 'login', 'user_id': identity}
+    if server_auth_code is not None:
+        request['server_auth_code'] = server_auth_code
+    await ws.send(json.dumps(request))
     while True:
         result = json.loads(await asyncio.wait_for(ws.recv(), timeout))
         if result.get('type') == 'login':

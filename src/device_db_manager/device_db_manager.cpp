@@ -360,6 +360,11 @@ void DeviceDBManager::InitDB() {
   }
 
   EnsureTextColumn(db_, "devices", "login_public_key");
+  // A device may hold a temporary password and a permanent password at the
+  // same time. Both slots live on the same row so a single device identity
+  // keeps both credentials.
+  EnsureTextColumn(db_, "devices", "permanent_password_salt");
+  EnsureTextColumn(db_, "devices", "permanent_password_hash");
   ExecuteSchemaStatement(db_,
       "BEGIN IMMEDIATE;"
       // Old device rules refer to password targets, not authenticated sources.
@@ -384,9 +389,14 @@ void DeviceDBManager::InitDB() {
       "CREATE TRIGGER IF NOT EXISTS reconnect_credential_delete "
       "AFTER DELETE ON devices BEGIN "
       "DELETE FROM device_reconnect_credentials WHERE device_id=OLD.device_id; END;"
+      // Recreate so databases created before permanent-password support pick
+      // up the new columns in the invalidation predicate.
+      "DROP TRIGGER IF EXISTS reconnect_credential_password_change;"
       "CREATE TRIGGER IF NOT EXISTS reconnect_credential_password_change "
-      "AFTER UPDATE OF password_salt,password_hash ON devices "
+      "AFTER UPDATE OF password_salt,password_hash,permanent_password_salt,permanent_password_hash ON devices "
       "WHEN OLD.password_salt<>NEW.password_salt OR OLD.password_hash<>NEW.password_hash "
+      "OR OLD.permanent_password_salt<>NEW.permanent_password_salt "
+      "OR OLD.permanent_password_hash<>NEW.permanent_password_hash "
       "BEGIN DELETE FROM device_reconnect_credentials WHERE device_id=OLD.device_id; END;"
       "CREATE TRIGGER IF NOT EXISTS reconnect_credential_key_binding "
       "AFTER UPDATE OF login_public_key ON devices "
@@ -820,6 +830,27 @@ std::optional<DevicePasswordRecord> DeviceDBManager::ReadPassword(
   return result;
 }
 
+std::optional<DevicePasswordRecord> DeviceDBManager::ReadPermanentPassword(
+    const std::string& device_id) {
+  if (device_id.empty() || device_id.size() > 128 ||
+      device_id.find('\0') != std::string::npos)
+    return std::nullopt;
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (!db_) return std::nullopt;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_,
+          "SELECT permanent_password_salt,permanent_password_hash FROM devices "
+          "WHERE device_id=?;",
+          -1, &stmt, nullptr) != SQLITE_OK)
+    return std::nullopt;
+  sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+  std::optional<DevicePasswordRecord> result;
+  if (sqlite3_step(stmt) == SQLITE_ROW)
+    result = DevicePasswordRecord{ColumnText(stmt, 0), ColumnText(stmt, 1)};
+  sqlite3_finalize(stmt);
+  return result;
+}
+
 std::optional<std::string> DeviceDBManager::ReadLoginPublicKey(
     const std::string& device_id) {
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);
@@ -842,14 +873,19 @@ bool DeviceDBManager::BindLoginPublicKey(const std::string& device_id,
     return false;
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);
   sqlite3_stmt* stmt = nullptr;
+  // Both slots are live at once, so bind the key to a credential in either
+  // slot; a rehash after the snapshot must still invalidate the binding.
   if (!db_ || sqlite3_prepare_v2(db_,
       "UPDATE devices SET login_public_key=? WHERE device_id=? AND login_public_key='' "
-      "AND password_salt=? AND password_hash=?;",
+      "AND ((password_salt=? AND password_hash=?) "
+      "OR (permanent_password_salt=? AND permanent_password_hash=?));",
       -1, &stmt, nullptr) != SQLITE_OK) return false;
   sqlite3_bind_text(stmt, 1, public_key.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, device_id.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 3, verified.salt.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 4, verified.hash.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 5, verified.salt.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 6, verified.hash.c_str(), -1, SQLITE_TRANSIENT);
   const bool bound = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
   sqlite3_finalize(stmt);
   return bound;
@@ -872,6 +908,41 @@ bool DeviceDBManager::CommitPassword(const std::string& device_id,
                          "WHERE device_id=? "
                          "AND password_salt=? AND password_hash=?;",
                          -1, &stmt, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_text(stmt, 1, replacement.salt.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, replacement.hash.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 3, device_id.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 4, expected.salt.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 5, expected.hash.c_str(), -1, SQLITE_TRANSIENT);
+  const bool success =
+      sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+  sqlite3_finalize(stmt);
+  return success;
+}
+
+bool DeviceDBManager::CommitPermanentPassword(
+    const std::string& device_id,
+    const DevicePasswordRecord& expected,
+    const DevicePasswordRecord& replacement) {
+  // An empty replacement clears the permanent password. An empty expected
+  // record (salt=="" && hash=="") stores the first permanent password via the
+  // same CAS, so a concurrent first write cannot be overwritten.
+  const bool replacement_empty = replacement.salt.empty() && replacement.hash.empty();
+  if (!replacement_empty && !DevicePassword::IsCurrent(replacement)) return false;
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (!db_) return false;
+  // Recheck even when no migration is needed: a concurrent reset/deletion
+  // must invalidate work computed from an older snapshot.
+  const auto current = ReadPermanentPassword(device_id);
+  if (!current || !(*current == expected)) return false;
+  if (expected == replacement) return true;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                          "UPDATE devices SET permanent_password_salt=?,"
+                          "permanent_password_hash=? "
+                          "WHERE device_id=? "
+                          "AND permanent_password_salt=? AND permanent_password_hash=?;",
+                          -1, &stmt, nullptr) != SQLITE_OK)
     return false;
   sqlite3_bind_text(stmt, 1, replacement.salt.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, replacement.hash.c_str(), -1, SQLITE_TRANSIENT);
