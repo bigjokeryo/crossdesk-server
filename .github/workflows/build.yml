@@ -94,7 +94,7 @@ jobs:
           compression-level: 0
 
   docker-build-check:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref_name != github.event.repository.default_branch }}
+    if: false # Fork publishes to GHCR via docker-ghcr.yml; Docker Hub jobs are disabled.
     needs: [validate-deployment, build]
     runs-on: ubuntu-22.04
 
@@ -128,7 +128,7 @@ jobs:
           cache-to: type=gha,scope=crossdesk-server-amd64,mode=max
 
   docker-test:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref_name == github.event.repository.default_branch }}
+    if: false # Fork publishes to GHCR via docker-ghcr.yml; Docker Hub jobs are disabled.
     needs: [validate-deployment, build]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -180,7 +180,7 @@ jobs:
           cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/crossdesk-server:buildcache-test-${{ matrix.arch }},mode=max
 
   docker-test-manifest:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref_name == github.event.repository.default_branch }}
+    if: false # Fork publishes to GHCR via docker-ghcr.yml; Docker Hub jobs are disabled.
     needs: docker-test
     runs-on: ubuntu-22.04
 
@@ -205,7 +205,7 @@ jobs:
             ${IMAGE_NAME}:test-arm64
 
   docker-release:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: false # Fork publishes to GHCR via docker-ghcr.yml; Docker Hub jobs are disabled.
     needs: [validate-deployment, build]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -259,7 +259,7 @@ jobs:
           cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/crossdesk-server:buildcache-${{ matrix.arch }},mode=max
 
   docker-manifest:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: false # Fork publishes to GHCR via docker-ghcr.yml; Docker Hub jobs are disabled.
     needs: docker-release
     runs-on: ubuntu-22.04
 
@@ -290,7 +290,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, docker-manifest]
+    needs: [build]
     runs-on: ubuntu-22.04
 
     steps:
@@ -307,7 +307,7 @@ jobs:
       - name: Prepare deployment assets
         shell: bash
         env:
-          CROSSDESK_IMAGE_REPOSITORY: ${{ secrets.DOCKERHUB_USERNAME }}/crossdesk-server
+          CROSSDESK_IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/crossdesk-server
         run: |
           cp compose.yaml dist/compose.yaml
           sed \
