@@ -1688,6 +1688,17 @@ void SignalServer::ProcessMessage(
     // 其余信令消息一律静默丢弃（不回复、不计入活动）。
     if (signal_negotiation_->AccountsEnabled() && type != "login" &&
         !signal_negotiation_->IsAccountVerified(hdl)) {
+      // Dropping silently made a gate failure indistinguishable from a client
+      // that never sent the message. Log it once per interval so the cause is
+      // visible without flooding a client that retries.
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          Clock::now().time_since_epoch()).count();
+      if (state->gate_drop_log_ms == 0 ||
+          now_ms - state->gate_drop_log_ms >= 10000) {
+        state->gate_drop_log_ms = now_ms;
+        LOG_WARN("Dropped [{}] from unverified connection [{}]: the account gate has not passed",
+                 type, transmission_manager_->GetUserId(hdl));
+      }
       return;
     }
     if (NotificationService::IsClientMessage(type)) {

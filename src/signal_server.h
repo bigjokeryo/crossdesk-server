@@ -90,6 +90,8 @@ class SignalServer {
     std::atomic<int64_t> credential_deadline_ms{0};
     // Application worker only. Preserve message order across async hashing.
     bool credential_pending = false;
+    // Throttles the diagnostic for signals dropped by the account gate.
+    int64_t gate_drop_log_ms = 0;
     std::deque<json> deferred_messages;
   };
   void AcceptNext();
