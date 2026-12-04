@@ -406,16 +406,17 @@
       durationTimer = null;
       setMessage('login-error', message || '', values);
       updateDocumentTitle();
-      // The previous ticket is spent; a fresh puzzle is required for the next
-      // attempt whenever the gate is enabled.
+      // Drop any stale puzzle; a fresh one is fetched only once the server
+      // actually asks for it, so opening the page costs nobody a challenge.
       captchaReset();
-      void captchaLoad();
     }
 
     const captchaPanel = document.getElementById('login-captcha');
     const captchaMaster = document.getElementById('captcha-master');
     const captchaTile = document.getElementById('captcha-tile');
     const captchaStage = document.getElementById('captcha-stage');
+    const captchaTrack = document.getElementById('captcha-track');
+    const captchaMarker = document.getElementById('captcha-marker');
     let captchaChallenge = null;
     let captchaTicket = '';
     let captchaSerial = 0;
@@ -434,19 +435,26 @@
       captchaPanel.classList.add('hidden');
       captchaMaster.removeAttribute('src');
       captchaTile.removeAttribute('src');
+      captchaMarker.classList.add('hidden');
       setMessage('captcha-error', '');
-      setMessage('captcha-hint', 'Drag the piece into the gap.');
+      setMessage('captcha-hint', 'Drag the piece until it lines up with the gap.');
     }
 
+    // The piece rides its own track under the master image instead of on top of
+    // it. Overlaying it would let the start position sit right next to the gap --
+    // and overlap it outright, since the sidecar puts the gap anywhere from the
+    // right third of the image leftwards while the piece is 60-70px wide. On a
+    // separate track the piece can never cover the answer, and the marker shows
+    // where the piece currently lines up on the master.
     function captchaPlaceTile(x) {
       const challenge = captchaChallenge;
       if (!challenge) return;
       const limit = Math.max(0, challenge.image_width - challenge.tile_width);
       captchaTileX = Math.min(Math.max(Math.round(x), 0), limit);
       captchaTile.style.left = `${captchaTileX}px`;
-      captchaTile.style.top = `${challenge.display_y}px`;
       captchaTile.setAttribute('aria-valuenow', String(captchaTileX));
       captchaTile.setAttribute('aria-valuemax', String(limit));
+      captchaMarker.style.left = `${captchaTileX + Math.round(challenge.tile_width / 2)}px`;
     }
 
     async function captchaLoad() {
@@ -491,12 +499,16 @@
       captchaMaster.width = challenge.image_width;
       captchaMaster.height = challenge.image_height;
       captchaMaster.src = `data:image/jpeg;base64,${challenge.master_image}`;
+      captchaTrack.style.width = `${challenge.image_width}px`;
+      captchaTrack.style.height = `${challenge.tile_height}px`;
+      captchaMarker.style.height = `${challenge.image_height}px`;
       captchaTile.width = challenge.tile_width;
       captchaTile.height = challenge.tile_height;
       captchaTile.src = `data:image/png;base64,${challenge.tile_image}`;
-      captchaPlaceTile(challenge.display_x);
+      captchaPlaceTile(0);
+      captchaMarker.classList.remove('hidden');
       captchaPanel.classList.remove('hidden');
-      setMessage('captcha-hint', 'Drag the piece into the gap.');
+      setMessage('captcha-hint', 'Drag the piece until it lines up with the gap.');
     }
 
     async function captchaVerify() {
@@ -597,6 +609,10 @@
       };
       if (captchaTicket) payload.captcha_ticket = captchaTicket;
       const body = JSON.stringify(payload);
+      // The password stays in the box whenever the server asks for a puzzle:
+      // solving it submits the form again, and an empty box would fail the
+      // second attempt that the user never got to type.
+      let keepPassword = false;
       try {
         const response = await fetch('/api/admin/login', {
           method: 'POST',
@@ -605,7 +621,10 @@
           signal: AbortSignal.timeout(12000),
           body
         });
-        if (response.ok) showDashboard();
+        if (response.ok) {
+          captchaTicket = '';
+          showDashboard();
+        }
         else if (response.status === 429) {
           const retryAfter = Number(response.headers.get('Retry-After'));
           const seconds = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : 900;
@@ -614,8 +633,10 @@
         else if (response.status === 400) {
           const result = await response.json().catch(() => ({}));
           if (result.error === 'captcha_required') {
-            // The ticket is spent whether or not the password was right.
+            // The ticket is spent whether or not the password was right, so a
+            // retry needs a fresh puzzle and the credentials still in place.
             captchaTicket = '';
+            keepPassword = true;
             setMessage('login-error', 'Solve the verification puzzle to continue.');
             await captchaLoad();
           } else showLogin('Invalid username or password');
@@ -624,7 +645,7 @@
       } catch (_) {
         showLogin('Connection error');
       } finally {
-        document.getElementById('password').value = '';
+        if (!keepPassword) document.getElementById('password').value = '';
         button.disabled = false;
         setMessage('login-submit', 'Login');
       }
@@ -1438,7 +1459,7 @@
       'Slide verification': '滑动验证',
       'New puzzle': '换一张',
       'Puzzle piece': '拼图滑块',
-      'Drag the piece into the gap.': '拖动拼图块到缺口处。',
+      'Drag the piece until it lines up with the gap.': '拖动下方拼图块，直到虚线标记对准缺口。',
       'Checking…': '正在校验…',
       'Verified.': '校验通过。',
       'Verification service unavailable.': '验证服务暂不可用。',
