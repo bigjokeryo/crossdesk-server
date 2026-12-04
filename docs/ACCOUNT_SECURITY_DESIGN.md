@@ -6,6 +6,8 @@
 > 修订（2026-12-04 二次）：**不做任何旧版本兼容，也不留应急闸门**（项目刚 fork，无历史包袱）。免拼图机制从「仅 unattended 的票据」改为「所有设备共用的长期设备票据」。
 >
 > 修订（2026-12-04 三次，落地回写）：按实际实现修正了接口路径（统一 `/api/captcha/*`）、builder 名（`slide-default`）、未绑定账号设备的票据规则、`visited` 通讯录写入点，并补记两处数据层修复。
+>
+> 修订（2026-12-04 四次，联调回写）：用真实 `go-captcha-service:1.0.5` 容器实测后修正了 sidecar 契约——成功信封是 `code:200`（不是 0）、字段是蛇形命名、图片字段带 `data:` 前缀、`check-data` 的 `value` 是 `"x,y"` 绝对坐标而非偏移量、`gocaptcha.json` 必须用新版 schema。
 
 ## 0. 决策摘要
 
@@ -143,7 +145,7 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
  "captcha_ticket_state":"missing"}   /* missing | expired | account_mismatch | device_key_changed */
 ```
 
-阶段二：客户端 `GET https://<host>:<port>/api/captcha/challenge` 拿 `{challenge_id, master_image, tile_image, image_width, image_height, tile_width, tile_height, ttl_seconds, builder}`（**不含答案，也不含 captchaKey**），用户拖动后 `POST /api/captcha/verify` 提交 `{challenge_id, value}`（`value` 为水平偏移量，也可传 `captchaKey` 风格的多值串由 sidecar 判定），成功回 `{ticket, expires_in:300}`。再带 `captcha_ticket` 重发 `login`。
+阶段二：客户端 `GET https://<host>:<port>/api/captcha/challenge` 拿 `{challenge_id, master_image, tile_image, image_width, image_height, tile_width, tile_height, display_x, display_y, ttl_seconds, builder}`（**不含答案，也不含 captchaKey**）。`master_image` 是主图 JPEG 的裸 base64，`tile_image` 是拼图块 PNG 的裸 base64（**都不带 `data:` 前缀**），`display_x`/`display_y` 是拼图块在缩略图条里的摆放位置，只用于初始渲染对齐，**不是答案**。用户拖动后 `POST /api/captcha/verify` 提交 `{challenge_id, value}`，`value` 必须是 **`"x,y"` 绝对坐标对**（用户拖到的落点），成功回 `{ticket, expires_in:300}`。再带 `captcha_ticket` 重发 `login`。
 
 - 票据一次性、5 分钟有效、绑定来源 IP 段（IPv4 /24、IPv6 /48）；`captcha_ticket` 字段 ≤64 字符（实际 43 字符 base64url）。
 - `verify` 无论成功失败都会消费掉该 `challenge_id`，同一个挑战不能重试。
@@ -174,7 +176,12 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
                         go-captcha-service:8080 (仅内部网络)
 ```
 
-- compose 新增服务 `captcha`：`image: ${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`（国内可直接把变量换成 `docker.1ms.run/wenlng/go-captcha-service:1.0.5`），`network_mode: host` 但**不映射宿主端口给公网**（只监听回环，靠 server 反代），挂载 `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`；`slide-default` 用镜像内置资源，不必挂 `resources`。
+- compose 新增服务 `captcha`：`image: ${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`（国内可直接把变量换成 `docker.1ms.run/wenlng/go-captcha-service:1.0.5`），`network_mode: host` 但**不映射宿主端口给公网**（只监听回环，靠 server 反代），按**文件**挂载 `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`；`slide-default` 用镜像内置资源，不必挂 `resources`。
+  - **镜像基于 scratch，没有 shell，绝不能把目录挂到 `/app`**（会遮蔽 `/app/go-captcha-service` 二进制，容器直接起不来）。只能像上面那样按文件挂载。
+  - **`gocaptcha.json` 必须是 1.0.5 的新 schema**：顶层要有 `config_version: 1`、`resources: {...}`，且各 builder 放在 `builder.{click_config_maps, click_shape_config_maps, slide_config_maps, drag_config_maps, rotate_config_maps}` 下面，每个 builder 内再分 `master`/`thumb` 两级。旧版扁平 schema（直接把 `slide_config_maps` 放顶层、thumb 参数平铺）会导致**所有 builder 一律 404 `captcha type not found`**。
+  - 只写 `builder.slide_config_maps."slide-default"` 时 slide 可用、其它 builder 仍 404；完全不挂 `gocaptcha.json` 时用镜像内置默认，6 个 builder 全部可用。
+  - 镜像内置 `/app/config.json` 还支持 `http_host`、`grpc_host`、`enable_dynamic_config`、`enable_service_discovery`、`auth_apis` 等键，仓库里的精简版可跑但缺这些。
+  - 官方默认 `slide-default`：master 300×220，thumb `range_graph_size {60,70}`、`range_graph_angles [{20,35}]`、`generate_graph_number:1`、`enable_graph_vertical_random:false`、`range_dead_zone_directions ["left","right"]`。
 - 服务端配置项（全部走环境变量，**空地址表示禁用**，便于本地无 sidecar 时联调）：
   - `CROSSDESK_CAPTCHA_ADDR`（默认 `127.0.0.1:8080`；空 = 关闭拼图闸门）
   - `CROSSDESK_CAPTCHA_BUILDER`（默认 `slide-default`）
@@ -183,14 +190,16 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
   - `CROSSDESK_CAPTCHA_CHALLENGE_TTL_SECONDS` / `CROSSDESK_CAPTCHA_TICKET_TTL_SECONDS`（30..3600，默认 300）
   - `CROSSDESK_CAPTCHA_DISABLED`（仅 `1/true/on` 才真关；其它任何值保持启用，防误关）
 - C++ 侧新增两条 HTTP 路由（复用现有 TLS 端口与 `OnHttp` 白名单）：
-  - `GET /api/captcha/challenge`（也接受 POST）→ 内部 `GET /api/v1/public/get-data?id=slide-default`，**白名单裁剪**后回给客户端：只透出 `masterImage`/`tileImage`/`imageWidth`/`imageHeight`/`tileWidth`/`tileHeight`，任何包含答案的字段（`tileX`/`tileY` 等）一律丢弃；`captchaKey` 留在服务端，与自生成的 43 字符 `challenge_id` 建立内存映射。
-  - `POST /api/captcha/verify` → 内部 `POST /api/v1/public/check-data`，body `{id:"slide-default", captchaKey:<查表>, value:<偏移量>}`；`data == "ok"` 才算通过，通过后签发我们自己的 `captcha_ticket`（一次性、5 分钟、绑 IP 段）。
+  - `GET /api/captcha/challenge`（也接受 POST）→ 内部 `GET /api/v1/public/get-data?id=slide-default`，**白名单裁剪**后回给客户端：只透出 `master_image`/`tile_image`/`image_width`/`image_height`/`tile_width`/`tile_height`/`display_x`/`display_y`，任何包含答案的字段（`tileX`/`tileY` 等）一律丢弃；`captchaKey` 留在服务端，与自生成的 43 字符 `challenge_id` 建立内存映射。sidecar 的响应是**蛇形命名 + `code:200` 信封**（不是 0），两个图片字段带 `data:image/...;base64,` 前缀，服务端解析时剥掉。
+  - `POST /api/captcha/verify` → 内部 `POST /api/v1/public/check-data`，body `{id:"slide-default", captchaKey:<查表>, value:"<x>,<y>"}`（请求体是驼峰）；`data == "ok"` 才算通过，通过后签发我们自己的 `captcha_ticket`（一次性、5 分钟、绑 IP 段）。
+  - **`value` 的语义已实测确定**：`get-data` 的 `display_x/display_y` 不是答案，`check-data` 要的是拼图块在主图里的**真实落点坐标**（上游 `slide.Validate(sx, sy, dx, dy, 4)` 容差 4px）。答案无法从 `get-data` 推导，必须由客户端上报用户拖到的绝对坐标。
+  - **`check-data` 调用即消费**：答错后 challenge 状态变 `failure`，再提交正确答案也返回 failure，所以同一 `challenge_id` 只有一次机会。
   - 两条路由支持 `OPTIONS` 预检（`204` + CORS 头），失败回 `Cache-Control: no-store`。
 
 客户端：
 
 - Web 后台：引入 [go-captcha-jslib](https://github.com/wenlng/go-captcha-jslib)（原生 JS，零框架依赖），放进 `admin/web/`，`/api/admin/login` 先要 `captcha_ticket`。
-- Slint 桌面端：写一个拖动控件（背景图 + 拼图块 + 水平拖动 + 上报 x），UI 约 200 行，无图像处理逻辑。
+- Slint 桌面端：写一个拖动控件（背景图 + 拼图块 + 水平拖动 + 上报落点坐标 `"x,y"`），约 200 行，无图像处理逻辑。
 
 为什么不是纯 C++ 自研：服务端目前只有 openssl/sqlite/spdlog/websocketpp/json 五个依赖、单二进制部署；sidecar 把「图像生成 + 答案校验 + 缓存 + 过期」整体外包，C++ 侧只做反代与票据消费，干净度得以保留。代价是多一个容器与一条内部依赖。
 
@@ -432,7 +441,7 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 | R6 | Lucky 写文件非原子导致读到半截证书 | 保持"重载失败保留旧 context"；加 `notAfter` 倒退检测；建议 Lucky 侧写临时文件后 rename |
 | R7 | 服务端与 coturn 共用证书路径，改配置易漏 | 两个 env 变量统一引用，compose 里 coturn 直接复用 |
 | R8 | 国内环境拉不到 `docker.io` 镜像 | `CROSSDESK_CAPTCHA_IMAGE` 可覆盖为 `docker.1ms.run/...` 镜像前缀；sidecar 不得外网可达 |
-| R9 | 服务端与 sidecar 版本耦合（答案格式可能变） | 镜像固定 `1.0.5`；`check-data` 只认 `data == "ok"`，其它一律按未通过；sidecar 不可达时失败关闭（登录被拒）而不是放行 |
+| R9 | 服务端与 sidecar 版本耦合（答案格式可能变） | 镜像固定 `1.0.5`；已按实测契约对齐（`code:200` 信封、蛇形字段名、`value` 为 `"x,y"` 绝对坐标）；`check-data` 只认 `data == "ok"`，其它一律按未通过；sidecar 不可达时失败关闭（登录被拒）而不是放行 |
 
 ---
 
