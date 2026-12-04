@@ -307,6 +307,8 @@ sudo docker compose up -d --no-build
 
 直接运行二进制时，需要先准备 [main.cpp](../src/main.cpp) 规定的 `/var/lib/crossdesk/certs`、数据库和日志路径；`CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` 是 Compose 的宿主机挂载设置，不是二进制的路径覆盖参数。二进制不会自动生成证书。
 
+二进制另外接受两个路径覆盖变量，便于并排部署与测试：`CROSSDESK_CERTS_DIR`（证书目录）与 `CROSSDESK_DB_PATH`（SQLite 文件，其 `-wal`/`-shm` 伴生文件与账号密码密钥会自动跟随）。留空或未设置时沿用上面的默认值，Compose 部署不需要设置它们。
+
 ### CI 测试镜像
 
 默认分支成功构建后发布多架构 `crossdesk/crossdesk-server:test`，该 tag 随后续构建变化。测试环境可在 `.env` 中设置 `CROSSDESK_IMAGE=crossdesk/crossdesk-server:test`，再执行部署章节的拉取与启动命令。正式部署使用固定发布 tag。发布产物与镜像流程见 [CI 工作流](../.github/workflows/build.yml)。

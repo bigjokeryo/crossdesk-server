@@ -8,6 +8,7 @@
 #define _MAIN_H_
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -16,6 +17,14 @@
 #include "signal_server.h"
 
 namespace {
+
+// Read an override from the environment, keeping the historical default when it
+// is unset or empty. Tests and side-by-side deployments need their own database
+// and certificate directory without rebuilding the binary.
+std::string EnvOr(const char* name, const std::string& fallback) {
+  const char* value = std::getenv(name);
+  return value && *value ? std::string(value) : fallback;
+}
 
 uint16_t ParsePort(const std::string& port) {
   size_t parsed_len = 0;
@@ -40,8 +49,9 @@ uint16_t ParsePort(const std::string& port) {
 int main(int argc, char* argv[]) {
   std::string port = "9090";
   std::string log_dir = "/var/log/crossdesk";
-  std::string certs_dir = "/var/lib/crossdesk/certs";
-  std::string db_path = "/var/lib/crossdesk/db/crossdesk-server.db";
+  std::string certs_dir = EnvOr("CROSSDESK_CERTS_DIR", "/var/lib/crossdesk/certs");
+  std::string db_path = EnvOr("CROSSDESK_DB_PATH",
+                              "/var/lib/crossdesk/db/crossdesk-server.db");
 
   if (argc > 1) {
     port = argv[1];

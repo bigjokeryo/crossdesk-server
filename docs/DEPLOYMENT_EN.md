@@ -309,6 +309,8 @@ sudo docker compose up -d --no-build
 
 Direct binary execution requires the certificate, database, and log paths defined in [main.cpp](../src/main.cpp), including `/var/lib/crossdesk/certs`. `CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` configure Compose host mounts; they do not override paths in the binary. The binary does not generate certificates.
 
+The binary does accept three path overrides for side-by-side deployments and tests: `CROSSDESK_CERTS_DIR` (certificate directory) and `CROSSDESK_DB_PATH` (the SQLite file; its `-wal`/`-shm` companions and the account-password key follow it). Unset or empty keeps the defaults above, so Compose deployments need neither.
+
 ### CI test image
 
 Successful default-branch builds publish the multi-architecture `crossdesk/crossdesk-server:test` tag, which changes with subsequent builds. Test deployments can set `CROSSDESK_IMAGE=crossdesk/crossdesk-server:test` in `.env` and use the pull/start commands above. Use fixed release tags for production. See the [CI workflow](../.github/workflows/build.yml) for artifacts and image publishing.
