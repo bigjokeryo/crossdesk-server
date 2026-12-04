@@ -1473,6 +1473,17 @@ bool DeviceDBManager::StartRemoteControlSession(
     return false;
   }
 
+  // A connection between two devices is what puts them in each other's address
+  // book, so both ends get a visited row for their own account. Unbound devices
+  // have no book, which is fine: nothing is written for them.
+  try {
+    RecordVisitedContacts(normalized_host_id, normalized_guest_id);
+  } catch (const std::exception& error) {
+    rollback();
+    LOG_ERROR("Failed to record visited contacts: {}", error.what());
+    return false;
+  }
+
   if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
     LOG_ERROR("Failed to commit StartRemoteControlSession transaction: {}",
               err_msg ? err_msg : sqlite3_errmsg(db_));
@@ -2665,4 +2676,42 @@ bool DeviceDBManager::UnbindAccountDevice(const std::string& device_id) {
   const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
   return ok;
+}
+
+// Both ends of a remote control session land in each other's address book as
+// `visited`: a device the account has talked to, not one that belongs to it.
+// Rows are keyed by the account of the end that owns the book, so a device that
+// is unbound simply contributes nothing.
+void DeviceDBManager::RecordVisitedContacts(const std::string& host_id,
+                                            const std::string& guest_id) {
+  const std::string host_account = GetAccountOfDevice(host_id).value_or("");
+  const std::string guest_account = GetAccountOfDevice(guest_id).value_or("");
+  const int64_t now = NowSeconds();
+  auto upsert = [this, now](const std::string& account,
+                            const std::string& peer) {
+    if (account.empty() || peer.empty() || account == peer) return true;
+    // A member row is never demoted: the account's own device stays a member.
+    const char* sql =
+        "INSERT INTO account_contacts(account_username,device_id,relation,"
+        "first_seen_at,last_connected_at,alias,group_name) "
+        "VALUES (?1,?2,'visited',?3,?3,'','') "
+        "ON CONFLICT(account_username,device_id) DO UPDATE SET "
+        "relation=CASE WHEN account_contacts.relation='member' THEN 'member' "
+        "ELSE 'visited' END,"
+        "last_connected_at=MAX(account_contacts.last_connected_at,excluded."
+        "last_connected_at);";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+      return false;
+    sqlite3_bind_text(stmt, 1, account.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, peer.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, now);
+    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+  };
+  if (!upsert(host_account, guest_id))
+    throw std::runtime_error(SqliteExecError(db_, sqlite3_errmsg(db_)));
+  if (!upsert(guest_account, host_id))
+    throw std::runtime_error(SqliteExecError(db_, sqlite3_errmsg(db_)));
 }

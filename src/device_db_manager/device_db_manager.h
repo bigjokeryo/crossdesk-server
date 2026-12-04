@@ -375,6 +375,10 @@ class DeviceDBManager {
                                     const std::string& guest_id = "");
   void UpdateDailyControllerKind(const std::string& device_id,
                                  const std::string& platform);
+  // Caller already holds db_mutex_ and an open transaction. Records a visited
+  // row in each end's own address book when that end is bound to an account.
+  void RecordVisitedContacts(const std::string& host_id,
+                             const std::string& guest_id);
 
  private:
   std::chrono::steady_clock::time_point read_deadline_ = (std::chrono::steady_clock::time_point::max)();
