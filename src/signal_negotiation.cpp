@@ -735,8 +735,10 @@ void SignalNegotiation::ApplyAccountGate(websocketpp::connection_hdl hdl,
   bool verified = false;
   std::string error;
   // Devices already bound to an account (persisted from a previous login)
-  // reconnect without resubmitting the account name or password. A device may
-  // switch accounts by supplying credentials for a different one.
+  // reconnect without resubmitting the account name or password. A submitted
+  // password is always verified, and an empty one only reuses the recorded
+  // binding for the same account: it never grants a new binding, so a missing
+  // password cannot quietly turn into an authenticated account switch.
   const auto bound = device_db_manager_->GetAccountOfDevice(device_id);
   if (username.empty()) {
     if (bound) {
@@ -746,18 +748,29 @@ void SignalNegotiation::ApplyAccountGate(websocketpp::connection_hdl hdl,
       error = "REQUIRED";
     }
   } else if (bound && *bound == username) {
-    verified = true;
-  } else if (!account_password.empty() &&
-             device_db_manager_->VerifyAccount(username, account_password)) {
-    // Binding must actually persist; a failed write keeps the stale account
-    // and would silently grant same-account control.
-    if (device_db_manager_->BindAccountDevice(device_id, username)) {
+    // Same account as the recorded binding: an empty password means the client
+    // reconnects with the persisted binding. When a password is submitted it is
+    // a fresh sign-in (for example the settings dialog checking edited
+    // credentials), so a wrong one has to be reported instead of ignored.
+    if (account_password.empty()) {
+      verified = true;
+    } else if (device_db_manager_->VerifyAccount(username, account_password)) {
       verified = true;
     } else {
-      error = "BIND_FAILED";
+      error = "INVALID";
     }
   } else {
-    error = "INVALID";
+    // A different account for this device is a real sign-in: the password is
+    // mandatory, and the binding only persists after it verifies.
+    if (account_password.empty()) {
+      error = "PASSWORD_REQUIRED";
+    } else if (!device_db_manager_->VerifyAccount(username, account_password)) {
+      error = "INVALID";
+    } else if (!device_db_manager_->BindAccountDevice(device_id, username)) {
+      error = "BIND_FAILED";
+    } else {
+      verified = true;
+    }
   }
 
   message["account_verified"] = verified;
