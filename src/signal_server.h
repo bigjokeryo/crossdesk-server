@@ -25,6 +25,7 @@
 #include "admin_auth.h"
 #include "admin_controller.h"
 #include "bounded_executor.h"
+#include "captcha_service.h"
 #include "device_db_manager.h"
 #include "notification_service.h"
 #include "presence_manager.h"
@@ -53,7 +54,8 @@ typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context>
 class SignalServer {
  public:
   SignalServer();
-  SignalServer(uint16_t port, std::string certs_dir, std::string db_path);
+  SignalServer(uint16_t port, std::string certs_dir, std::string db_path,
+               std::string tls_cert_path = "", std::string tls_key_path = "");
   ~SignalServer();
 
   bool OnOpen(websocketpp::connection_hdl hdl);
@@ -153,6 +155,7 @@ class SignalServer {
   void LogCredentialDiagnostics();
   void CompleteHttp(websocketpp::connection_hdl hdl,
                     AdminHttpResponse response);
+  AdminHttpResponse HandleCaptcha(const AdminHttpRequest& request);
   void WorkerFailed(std::exception_ptr error);
   void RequestBackpressureClose(websocketpp::connection_hdl hdl);
   void QueueAnnouncementNotifications();
@@ -165,6 +168,12 @@ class SignalServer {
   server server_;
   uint16_t port_;
   std::string certs_dir_;
+  // TLS material is fully parameterised so a certificate can be mounted from
+  // anywhere. CROSSDESK_TLS_CERT_PATH / CROSSDESK_TLS_KEY_PATH win; otherwise
+  // the historic certs_dir/api.crossdesk.cn_* files are used.
+  std::string tls_cert_path_;
+  std::string tls_key_path_;
+  double tls_not_after_ = 0;  // NotAfter epoch seconds of the loaded leaf.
   // Only the network thread touches the endpoint and the connection map.
   std::map<websocketpp::connection_hdl, std::shared_ptr<ConnectionState>,
            std::owner_less<websocketpp::connection_hdl>>
@@ -188,7 +197,7 @@ class SignalServer {
   static constexpr int kListenBacklog = 4096;
   const long heartbeat_timeout_ms_ = 30000, check_interval_ms_ = 5000;
   const long authentication_timeout_ms_ = 15000, http_timeout_ms_ = 10000;
-  const long tls_reload_interval_ms_ = 30000;
+  long tls_reload_interval_ms_ = 30000;
   Clock::time_point next_tls_reload_{};
   Clock::time_point next_accept_warning_{}, next_preopen_warning_{};
   // Diagnostics are updated only on the network thread. Counters are cumulative.
@@ -241,6 +250,7 @@ class SignalServer {
   std::shared_ptr<TransmissionManager> transmission_manager_;
   std::unique_ptr<DeviceDBManager> device_db_manager_;
   std::unique_ptr<SignalNegotiation> signal_negotiation_;
+  std::shared_ptr<CaptchaService> captcha_service_;
   std::unique_ptr<SessionRecovery> session_recovery_;
   std::unique_ptr<PresenceManager> presence_manager_;
   std::unique_ptr<NotificationService> notification_service_;

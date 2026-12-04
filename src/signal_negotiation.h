@@ -24,6 +24,7 @@
 
 using nlohmann::json;
 class SessionRecovery;
+class CaptchaService;
 
 // 服务端连接授权码配置。默认关闭，保持现有部署和测试行为不变。
 struct AuthCodeConfig {
@@ -90,9 +91,20 @@ class SignalNegotiation {
   bool turn_credentials(websocketpp::connection_hdl hdl, const json& j);
   bool client_info(websocketpp::connection_hdl hdl, const json& j);
   bool revoke_reconnect_credential(websocketpp::connection_hdl hdl);
+  // Account-management messages (available once the gate has passed).
+  bool update_contact(websocketpp::connection_hdl hdl, const json& j);
+  bool contacts_sync(websocketpp::connection_hdl hdl, const json& j);
+  bool list_devices(websocketpp::connection_hdl hdl, const json& j);
+  bool revoke_device(websocketpp::connection_hdl hdl, const json& j);
+  bool change_account_password(websocketpp::connection_hdl hdl, const json& j,
+                               const std::string& source_address = "",
+                               const CredentialDispatch& dispatch = {});
   void OnTemporaryControllerDisconnect(const std::string& user_id);
   void ForgetPasswordChangeResults(const std::string& device_id);
   void SetSessionRecovery(SessionRecovery* recovery) { recovery_ = recovery; }
+  void SetCaptchaService(std::shared_ptr<CaptchaService> captcha) {
+    captcha_service_ = std::move(captcha);
+  }
   std::shared_ptr<DeviceAuthLimiter> AuthLimiter() const { return device_auth_limiter_; }
 
   // Server-side account gate: a deployment is account-gated while at least one
@@ -131,8 +143,8 @@ class SignalNegotiation {
                      const std::string& host_id,
                      const DeviceCredential& credential, bool registration,
                      std::optional<int64_t> reconnect_expires = std::nullopt,
-                     const std::string& verified_login_key = "");
-  void RegisterDevice(websocketpp::connection_hdl hdl,
+                     const std::string& verified_login_key = "",
+                     const std::string& source_address = "");  void RegisterDevice(websocketpp::connection_hdl hdl,
                        const std::string& source, const std::string& kind,
                        json failure, const CredentialDispatch& dispatch,
                        std::function<void(const DeviceCredential&, bool)> finish,
@@ -196,6 +208,38 @@ class SignalNegotiation {
   mutable int account_cache_count_ = -1;
   mutable std::chrono::steady_clock::time_point account_cache_time_{};
   SessionRecovery* recovery_ = nullptr;
+  std::shared_ptr<CaptchaService> captcha_service_;
+  // Device tickets outlive a single connection: a device that solved the puzzle
+  // once may reconnect for the ticket lifetime without solving it again.
+  struct CaptchaGate {
+    std::string device_id;
+    bool used_device_ticket = false;
+    int64_t ticket_expires_at = 0;
+  };
+  // Application-worker owned, keyed by connection: a gate result belongs to one
+  // login attempt and is dropped once that attempt completes or fails.
+  std::map<websocketpp::connection_hdl, CaptchaGate,
+           std::owner_less<websocketpp::connection_hdl>> captcha_gates_;
+  // Returns false when the gate rejected the login; failure is then filled with
+  // the CAPTCHA_REQUIRED reply. On success the outcome is remembered for
+  // CompleteLogin, which issues or renews the long-lived device ticket.
+  bool ApplyDeviceCaptchaGate(websocketpp::connection_hdl hdl,
+                              const std::string& device_id, const json& request,
+                              const std::string& source_address, json& failure);  // Called once a login has been fully authorized: issue a fresh long-lived
+  // ticket for a device that just solved a puzzle, or renew an existing one,
+  // then record the login in the audit trail.
+  void FinishLoginTicket(websocketpp::connection_hdl hdl, json& message,
+                         const std::string& device_id,
+                         const std::string& login_public_key,
+                         const std::string& source_address);
+  int DeviceTicketDays() const;
+  void AuditLogin(const std::string& account_username,
+                  const std::string& device_id, const std::string& event,
+                  const std::string& source_address,
+                  const std::string& client_platform,
+                  const std::string& detail = "");
+  // Contact list in the shape the clients consume, with liveness attached.
+  json BuildContactList(const std::string& account_username);
 };
 
 #endif

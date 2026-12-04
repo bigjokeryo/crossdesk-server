@@ -6,10 +6,14 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <utility>
+
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include "common.h"
 #include "log.h"
@@ -37,6 +41,28 @@ int EnvMillis(const char* name, int fallback, int min_value, int max_value) {
 std::string EnvString(const char* name) {
   const char* raw = std::getenv(name);
   return raw ? raw : "";
+}
+
+// NotAfter of the first certificate in a PEM chain, as epoch seconds. Returns 0
+// when the file cannot be parsed, which disables the backwards-expiry guard
+// rather than blocking a reload.
+double TlsLeafNotAfter(const std::string& path) {
+  BIO* bio = BIO_new_file(path.c_str(), "r");
+  if (bio == nullptr) return 0;
+  X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (cert == nullptr) return 0;
+  double not_after = 0;
+  const ASN1_TIME* expiry = X509_get0_notAfter(cert);
+  if (expiry != nullptr) {
+    struct tm tm_value {};
+    if (ASN1_TIME_to_tm(expiry, &tm_value) == 1) {
+      const auto seconds = timegm(&tm_value);
+      if (seconds > 0) not_after = static_cast<double>(seconds);
+    }
+  }
+  X509_free(cert);
+  return not_after;
 }
 
 std::shared_ptr<IceServerConfigIssuer> CreateIceServerConfigIssuer() {
@@ -77,6 +103,13 @@ void SetJsonResponse(server::connection_ptr con,
   con->append_header("Access-Control-Allow-Headers", "Content-Type");
   con->append_header("Cache-Control", "no-store");
   con->set_body(body.dump());
+}
+
+// The captcha endpoints live outside the admin namespace: a device that has no
+// session yet must be able to fetch a puzzle. Keep the surface to exactly two
+// resources so nothing else accidentally becomes reachable pre-auth.
+bool IsCaptchaRoute(const std::string& resource) {
+  return resource == "/captcha/challenge" || resource == "/captcha/verify";
 }
 
 void SetAdminResponse(server::connection_ptr con,
@@ -125,14 +158,25 @@ SignalServer::SignalServer()
                    "/var/lib/crossdesk/db/crossdesk-server.db") {}
 
 SignalServer::SignalServer(uint16_t port, std::string certs_dir,
-                           std::string db_path)
+                           std::string db_path, std::string tls_cert_path,
+                           std::string tls_key_path)
     : port_(port), certs_dir_(std::move(certs_dir)),
+      tls_cert_path_(tls_cert_path.empty()
+                         ? certs_dir_ + "/api.crossdesk.cn_bundle.crt"
+                         : std::move(tls_cert_path)),
+      tls_key_path_(tls_key_path.empty()
+                        ? certs_dir_ + "/api.crossdesk.cn.key"
+                        : std::move(tls_key_path)),
       announcement_interval_ms_(
-          EnvMillis("CROSSDESK_ANNOUNCEMENT_INTERVAL_MS", 250, 10, 60000)) {
+          EnvMillis("CROSSDESK_ANNOUNCEMENT_INTERVAL_MS", 250, 10, 60000)),
+      tls_reload_interval_ms_(
+          EnvMillis("CROSSDESK_TLS_RELOAD_INTERVAL_MS", 60000, 5000, 3600000)) {
   LOG_INFO(
       "Starting CrossDesk Signaling Server on port {}, certs_dir: {}, "
       "db_path: {}",
       port_, certs_dir_, db_path);
+  LOG_INFO("TLS material: cert={}, key={}, reload_interval_ms={}",
+           tls_cert_path_, tls_key_path_, tls_reload_interval_ms_);
 
   DevicePassword::CheckSupport();
   credential_worker_count_ = EnvMillis("CROSSDESK_AUTH_WORKERS", 2, 1, 32);
@@ -220,6 +264,13 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
       transmission_manager_, device_db_manager_.get(), nullptr,
       CreateIceServerConfigIssuer(), nullptr, source_rate,
       AuthCodeConfig::FromEnvironment());
+  captcha_service_ = std::make_shared<CaptchaService>(
+      CaptchaService::Config::FromEnvironment());
+  signal_negotiation_->SetCaptchaService(captcha_service_);
+  LOG_INFO("Captcha gate: enabled={}, builder={}, address={}",
+           captcha_service_->Enabled(), captcha_service_->config().builder,
+           captcha_service_->Enabled() ? captcha_service_->config().address
+                                       : std::string("<unset>"));
   signal_negotiation_->SetSessionRecovery(session_recovery_.get());
   signal_negotiation_->SetSendMsgCallback(std::bind(&SignalServer::SendMsg,
                                                     this, std::placeholders::_1,
@@ -298,8 +349,8 @@ context_ptr SignalServer::OnTlsInit(websocketpp::connection_hdl) {
 }
 
 void SignalServer::ReloadTlsContext() {
-  const auto cert = certs_dir_ + "/api.crossdesk.cn_bundle.crt";
-  const auto key = certs_dir_ + "/api.crossdesk.cn.key";
+  const auto cert = tls_cert_path_;
+  const auto key = tls_key_path_;
   auto stamp = [](const std::string& path) {
     return std::to_string(
                std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -319,6 +370,14 @@ void SignalServer::ReloadTlsContext() {
   ctx->use_private_key_file(key, asio::ssl::context::pem);
   if (SSL_CTX_check_private_key(ctx->native_handle()) != 1)
     throw std::runtime_error("TLS certificate and private key do not match");
+  // Guard against a stale ACME renewal being published over a newer
+  // certificate: the leaf's NotAfter must not move backwards.
+  const double not_after = TlsLeafNotAfter(cert);
+  if (not_after > 0 && tls_not_after_ > 0 && not_after < tls_not_after_) {
+    throw std::runtime_error(
+        "TLS certificate expires earlier than the loaded one; refusing to "
+        "publish a stale renewal");
+  }
   if (SSL_CTX_set_cipher_list(
           ctx->native_handle(),
           "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
@@ -336,6 +395,7 @@ void SignalServer::ReloadTlsContext() {
       });
   std::atomic_store(&tls_context_, ctx);
   tls_generation_ = generation;
+  tls_not_after_ = not_after;
   LOG_INFO("TLS context loaded and published for new connections");
 }
 
@@ -959,7 +1019,8 @@ void SignalServer::OnHttp(websocketpp::connection_hdl hdl) {
   CompleteHandshake(it->second, true);
   const auto resource = con->get_resource();
   const bool admin = AdminController::IsAdminRoute(resource);
-  if (!admin && resource != "/stats" && resource != "/api/stats") {
+  const bool captcha = IsCaptchaRoute(resource);
+  if (!admin && !captcha && resource != "/stats" && resource != "/api/stats") {
     SetJsonResponse(con, websocketpp::http::status_code::not_found,
                     {{"error", "not_found"}});
     return;
@@ -976,11 +1037,12 @@ void SignalServer::OnHttp(websocketpp::connection_hdl hdl) {
   con->defer_http_response();
   state->pending_http = con;
   state->accepted = Clock::now();
-  const bool reader =
-      !admin || (request.method != "POST" && request.method != "DELETE");
+  const bool reader = captcha ||
+                      (!admin || (request.method != "POST" &&
+                                  request.method != "DELETE"));
   auto* worker = reader ? admin_worker_.get() : application_worker_.get();
   if (!worker->Submit([this, hdl, state, request = std::move(request), admin,
-                       reader] {
+                       captcha, reader] {
         if (!state->alive) return;
         const auto started = Clock::now();
         AdminHttpResponse response;
@@ -991,7 +1053,9 @@ void SignalServer::OnHttp(websocketpp::connection_hdl hdl) {
           notification_read_service_->SetReadDeadline(deadline);
         }
         try {
-          if (admin) {
+          if (captcha) {
+            response = HandleCaptcha(request);
+          } else if (admin) {
             auto* controller = reader ? admin_read_controller_.get()
                                       : admin_controller_.get();
             response = controller->Handle(request);
@@ -1046,6 +1110,98 @@ void SignalServer::CompleteHttp(websocketpp::connection_hdl hdl,
   if (ec) con->terminate(ec);
 }
 
+namespace {
+
+AdminHttpResponse CaptchaError(int status, const std::string& code,
+                               const std::string& retry_after = "") {
+  AdminHttpResponse response;
+  response.status = status;
+  response.content_type = "application/json; charset=utf-8";
+  response.headers.push_back({"Cache-Control", "no-store"});
+  response.headers.push_back({"Access-Control-Allow-Origin", "*"});
+  if (!retry_after.empty()) response.headers.push_back({"Retry-After", retry_after});
+  response.body = json{{"error", code}}.dump();
+  return response;
+}
+
+AdminHttpResponse JsonOk(json body) {
+  AdminHttpResponse response;
+  response.status = 200;
+  response.content_type = "application/json; charset=utf-8";
+  response.headers.push_back({"Cache-Control", "no-store"});
+  response.headers.push_back({"Access-Control-Allow-Origin", "*"});
+  response.body = std::move(body).dump();
+  return response;
+}
+
+}  // namespace
+
+// Puzzles are fetched and solved over plain HTTP before the WebSocket login, so
+// the gate cannot be bypassed by a client that simply skips the UI.
+AdminHttpResponse SignalServer::HandleCaptcha(const AdminHttpRequest& request) {
+  if (!captcha_service_ || !captcha_service_->Enabled()) {
+    return CaptchaError(503, "captcha_disabled", "5");
+  }
+  if (request.method == "OPTIONS") {
+    AdminHttpResponse response;
+    response.status = 204;
+    response.headers.push_back({"Access-Control-Allow-Origin", "*"});
+    response.headers.push_back({"Access-Control-Allow-Methods", "GET, POST, OPTIONS"});
+    response.headers.push_back({"Access-Control-Allow-Headers", "Content-Type"});
+    response.headers.push_back({"Access-Control-Max-Age", "600"});
+    return response;
+  }
+  if (request.resource == "/captcha/challenge") {
+    if (request.method != "GET" && request.method != "POST") {
+      return CaptchaError(405, "method_not_allowed");
+    }
+    std::string error;
+    const auto challenge =
+        captcha_service_->CreateChallenge(request.source_address, &error);
+    if (!challenge.has_value()) {
+      LOG_WARN("Captcha challenge failed for {}: {}", request.source_address,
+               error);
+      const int status = error == "captcha_disabled" ? 503 : 502;
+      return CaptchaError(status, error.empty() ? "captcha_unavailable" : error,
+                          status == 502 ? "2" : "5");
+    }
+    return JsonOk(json{{"challenge_id", challenge->challenge_id},
+                       {"master_image", challenge->master_image},
+                       {"tile_image", challenge->tile_image},
+                       {"image_width", challenge->image_width},
+                       {"image_height", challenge->image_height},
+                       {"tile_width", challenge->tile_width},
+                       {"tile_height", challenge->tile_height},
+                       {"ttl_seconds", challenge->ttl_seconds},
+                       {"builder", captcha_service_->config().builder}});
+  }
+  // /captcha/verify
+  if (request.method != "POST") {
+    return CaptchaError(405, "method_not_allowed");
+  }
+  json body = json::parse(request.body, nullptr, false);
+  if (body.is_discarded() || !body.is_object()) {
+    return CaptchaError(400, "invalid_json");
+  }
+  const auto challenge_id = body.value("challenge_id", std::string());
+  const auto value = body.value("value", std::string());
+  if (challenge_id.empty() || value.empty()) {
+    return CaptchaError(400, "invalid_request");
+  }
+  const auto result =
+      captcha_service_->Verify(challenge_id, value, request.source_address);
+  if (result.ok) {
+    return JsonOk(json{{"ticket", result.ticket},
+                       {"expires_in", result.expires_in}});
+  }
+  // Only a wrong answer is the user's fault; infrastructure gaps must not lock
+  // a device out of its own account.
+  const int status = result.count_failure ? 400 : 503;
+  return CaptchaError(status, result.error.empty() ? "captcha_failed"
+                                                   : result.error,
+                      result.count_failure ? "" : "2");
+}
+
 void SignalServer::ScheduleRuntimeHeartbeat() {
   if (runtime_job_pending_ || stopping_) return;
   runtime_job_pending_ = application_worker_->Submit([this] {
@@ -1095,6 +1251,15 @@ void SignalServer::ScheduleRetentionCleanup() {
         }
         const bool more_audit = device_db_manager_->CleanupAdminDataAudit(
             retention_policy_.log_days);
+        const auto contacts =
+            device_db_manager_->CleanupAccountContacts(retention_policy_.log_days);
+        const auto audit =
+            device_db_manager_->CleanupLoginAudit(retention_policy_.log_days);
+        const auto stale_tickets =
+            device_db_manager_->CleanupExpiredDeviceLoginTickets();
+        if (contacts || audit || stale_tickets)
+          LOG_INFO("Retention cleanup: contacts={} login_audit={} tickets={}",
+                   contacts, audit, stale_tickets);
         if (result.devices || result.associations || result.credentials)
           LOG_INFO("Retention cleanup: devices={} associations={} credentials={} "
                    "offline_days={}",
@@ -1777,6 +1942,22 @@ void SignalServer::ProcessMessage(
       case "change_password"_H:
         valid = signal_negotiation_->change_password(hdl, j, state->source_address,
                                              dispatch);
+        break;
+      case "update_contact"_H:
+        valid = signal_negotiation_->update_contact(hdl, j);
+        break;
+      case "contacts_sync"_H:
+        valid = signal_negotiation_->contacts_sync(hdl, j);
+        break;
+      case "list_devices"_H:
+        valid = signal_negotiation_->list_devices(hdl, j);
+        break;
+      case "revoke_device"_H:
+        valid = signal_negotiation_->revoke_device(hdl, j);
+        break;
+      case "change_account_password"_H:
+        valid = signal_negotiation_->change_account_password(
+            hdl, j, state->source_address, dispatch);
         break;
       case "turn_credentials"_H:
         valid = signal_negotiation_->turn_credentials(hdl, j);

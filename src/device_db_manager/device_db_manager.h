@@ -187,6 +187,9 @@ class DeviceDBManager {
   bool BindLoginPublicKey(const std::string& device_id,
                          const DevicePasswordRecord& verified,
                          const std::string& public_key);
+  // Drops a bound key. Used by device revocation and by account password
+  // rotation, which invalidates every other device's key binding.
+  bool ClearLoginPublicKey(const std::string& device_id);
   bool RemoveDevice(const std::string& device_id);
   // Only persistent device identities receive credentials. Store the digest,
   // never the bearer token; successful password login replaces the old token.

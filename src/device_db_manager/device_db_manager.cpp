@@ -958,10 +958,26 @@ std::optional<std::string> DeviceDBManager::ReadLoginPublicKey(
   return key;
 }
 
+// Revocation and password rotation must be able to drop a bound key; the normal
+// bind path is deliberately one-way (it can only fill an empty slot).
+bool DeviceDBManager::ClearLoginPublicKey(const std::string& device_id) {
+  if (device_id.empty()) return false;
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  sqlite3_stmt* stmt = nullptr;
+  if (!db_ || sqlite3_prepare_v2(db_,
+      "UPDATE devices SET login_public_key='' WHERE device_id=?;",
+      -1, &stmt, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+  const int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  // A missing device is reported as success: revocation is idempotent, and a
+  // deleted row has no key left to clear.
+  return rc == SQLITE_DONE;
+}
+
 bool DeviceDBManager::BindLoginPublicKey(const std::string& device_id,
                                         const DevicePasswordRecord& verified,
-                                        const std::string& public_key) {
-  if (public_key.size() != 64 || !std::all_of(public_key.begin(), public_key.end(),
+                                        const std::string& public_key) {  if (public_key.size() != 64 || !std::all_of(public_key.begin(), public_key.end(),
       [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
     return false;
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);

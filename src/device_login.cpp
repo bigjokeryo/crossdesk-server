@@ -7,6 +7,7 @@
 #include <array>
 #include <memory>
 
+#include "captcha_service.h"
 #include "controller_identity.h"
 
 namespace {
@@ -109,12 +110,22 @@ bool SignalNegotiation::LoginWithKey(websocketpp::connection_hdl hdl,
       return reject();
 
     auto completed = std::make_shared<bool>(false);
-    auto finish = [this, hdl, request, id, public_key, completed, on_login](
+    auto finish = [this, hdl, request, id, public_key, completed, on_login,
+                   source](
                       const DeviceCredential& credential, bool registration) {
       *completed = CompleteLogin(hdl, request, id, credential, registration,
-                                 std::nullopt, public_key);
+                                 std::nullopt, public_key, source);
       if (*completed && on_login) on_login();
     };
+    // The puzzle gate is checked after the signature: only a device that proves
+    // possession of its key may ask whether it is exempt, otherwise anyone
+    // could probe ticket state for arbitrary device IDs.
+    if (!id.empty() && !controller && captcha_service_ &&
+        captcha_service_->Enabled()) {
+      json gate_failure = failure;
+      if (!ApplyDeviceCaptchaGate(hdl, device_id, request, source, gate_failure))
+        return false;
+    }
     if (id.empty()) {
       if (!password.empty()) return reject();
       RegisterDevice(hdl, source, id, failure, dispatch, finish, public_key);

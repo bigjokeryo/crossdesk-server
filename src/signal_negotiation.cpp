@@ -1,4 +1,5 @@
 #include "signal_negotiation.h"
+#include "captcha_service.h"
 #include "controller_identity.h"
 #include "session_recovery.h"
 
@@ -158,6 +159,16 @@ bool ValidPasswordForKind(const std::string& password,
   return password_kind == "permanent"
              ? ValidPermanentPassword(password)
              : ValidTemporaryPassword(password);
+}
+
+// The device ticket lifetime is a deployment policy, not a per-request option.
+int DeviceTicketDaysFromEnvironment() {
+  const auto raw = AuthEnvString("CROSSDESK_DEVICE_TICKET_DAYS");
+  if (raw.empty()) return 90;
+  char* end = nullptr;
+  const long value = std::strtol(raw.c_str(), &end, 10);
+  if (end == raw.c_str() || *end != '\0' || value < 1 || value > 3650) return 90;
+  return static_cast<int>(value);
 }
 
 }  // namespace
@@ -469,10 +480,22 @@ bool SignalNegotiation::login_user(websocketpp::connection_hdl hdl,
     return false;
   }
 
+  // The puzzle gate runs before any credential work: an unsolved or expired
+  // ticket must not consume a password-hash slot, and its failure has to be
+  // reported even when the device would have had no credentials at all.
+  // Temporary controller registrations carry no stable identity to bind a
+  // ticket to, so they are exempt.
+  if (captcha_service_ && captcha_service_->Enabled() &&
+      !host_id.empty() && !IsTemporaryControllerRegistration(host_id)) {
+    if (!ApplyDeviceCaptchaGate(hdl, host_id, j, source_address, failure))
+      return false;
+  }
+
   auto completed = std::make_shared<bool>(false);
-  auto finish = [this, hdl, j, host_id, completed, on_login](
+  auto finish = [this, hdl, j, host_id, completed, on_login, source_address](
                     const DeviceCredential& credential, bool registration) {
-    *completed = CompleteLogin(hdl, j, host_id, credential, registration);
+    *completed = CompleteLogin(hdl, j, host_id, credential, registration,
+                               std::nullopt, "", source_address);
     if (*completed && on_login) on_login();
   };
   if (j.contains("reconnect_token")) {
@@ -491,7 +514,8 @@ bool SignalNegotiation::login_user(websocketpp::connection_hdl hdl,
     }
     // High-entropy credentials use a bounded digest lookup, not the password
     // work queue or its per-IP quota. Never silently fall back to Argon2 here.
-    *completed = CompleteLogin(hdl, j, host_id, {host_id, "", false}, false, expires);
+    *completed = CompleteLogin(hdl, j, host_id, {host_id, "", false}, false,
+                               expires, "", source_address);
     if (*completed && on_login) on_login();
   } else if (host_id.rfind("C-", 0) == 0) {
     finish({host_id, "", false}, false);
@@ -549,7 +573,8 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
                                       const DeviceCredential& dev_cred,
                                       bool registration,
                                       std::optional<int64_t> reconnect_expires,
-                                      const std::string& verified_login_key) {
+                                      const std::string& verified_login_key,
+                                      const std::string& source_address) {
   const auto connection = hdl.lock();
   if (!connection || !transmission_manager_->GetUserId(hdl).empty())
     return false;
@@ -649,6 +674,8 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
     ApplyAccountGate(hdl, j, ret_host_id, message);
     if (!IsTemporaryControllerId(ret_host_id))
       BindHostIfAccountVerified(hdl, ret_host_id);
+    FinishLoginTicket(hdl, message, ret_host_id, verified_login_key,
+                      source_address);
     send_msg_(hdl, message);
   } else {
     const auto device_id = host_id.substr(2);
@@ -673,6 +700,8 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
     AddLoginIceConfig(message, j, host_id);
     ApplyAccountGate(hdl, j, device_id, message);
     BindHostIfAccountVerified(hdl, host_id);
+    FinishLoginTicket(hdl, message, device_id, verified_login_key,
+                      source_address);
     send_msg_(hdl, message);
   }
 
@@ -785,12 +814,19 @@ void SignalNegotiation::ApplyAccountGate(websocketpp::connection_hdl hdl,
     message["account_error"] = error;
     LOG_WARN("Device [{}] login rejected by account gate ({})", device_id,
              error);
+    // The puzzle may have been solved for a login that still failed; do not let
+    // its gate result leak into a later attempt on the same connection.
+    captcha_gates_.erase(hdl);
     return;
   }
 
   MarkAccountVerified(hdl);
   message["account_devices"] =
       device_db_manager_->GetAccountDevices(username);
+  // Reaching this point means the account gate passed, which is the one moment
+  // a member row can be recorded for the device.
+  device_db_manager_->UpsertAccountContact(username, device_id, "member", 0);
+  message["account_contacts"] = BuildContactList(username);
 }
 
 void SignalNegotiation::BindHostIfAccountVerified(
@@ -818,6 +854,159 @@ bool SignalNegotiation::SameAccountControl(
   return controller && target && *controller == *target;
 }
 
+// ---- Captcha gate and long-lived device tickets ------------------------------
+
+int SignalNegotiation::DeviceTicketDays() const {
+  return DeviceTicketDaysFromEnvironment();
+}
+
+bool SignalNegotiation::ApplyDeviceCaptchaGate(
+    websocketpp::connection_hdl hdl, const std::string& device_id,
+    const json& request, const std::string& source_address, json& failure) {
+  // The same message doubles as the puzzle ticket and the long-lived device
+  // ticket, so a client only ever has to persist one field.
+  std::string ticket;
+  const auto field = request.find("captcha_ticket");
+  if (field != request.end() && field->is_string() && field->get_ref<const std::string&>().size() <= 64)
+    ticket = field->get<std::string>();
+
+  const auto bound = device_db_manager_->GetAccountOfDevice(device_id);
+  const auto login_key = device_db_manager_->ReadLoginPublicKey(device_id);
+  const std::string account_username = bound.value_or("");
+  const std::string public_key = login_key.value_or("");
+
+  if (!ticket.empty()) {
+    // A device ticket already proves this exact device, account and key solved
+    // a puzzle, so it is checked first: a valid one skips the puzzle entirely.
+    std::string state;
+    const auto expires = device_db_manager_->VerifyDeviceLoginTicket(
+        device_id, ticket, account_username, public_key, &state);
+    if (expires) {
+      captcha_gates_[hdl] = CaptchaGate{device_id, true, *expires};
+      return true;
+    }
+    // A one-off puzzle ticket is only good for this login, from this network.
+    if (captcha_service_->ConsumeTicket(ticket, source_address)) {
+      captcha_gates_[hdl] = CaptchaGate{device_id, false, 0};
+      AuditLogin(account_username, device_id, "captcha_ok", source_address, "");
+      return true;
+    }
+    captcha_gates_.erase(hdl);
+    SetFailure(failure, "CAPTCHA_REQUIRED", "captcha_required");
+    failure["captcha_ticket_state"] = state.empty() ? "expired" : state;
+    LOG_WARN("Device [{}] login requires a captcha (ticket state {})", device_id,
+             failure["captcha_ticket_state"].get<std::string>());
+    // A failed puzzle is a failed login attempt: it shares the password window
+    // so guessing captchas is no cheaper than guessing passwords.
+    const auto principal = json::array(
+        {transmission_manager_->GetVerifiedDeviceId(hdl).empty() ? "ip"
+                                                                 : "controller",
+         transmission_manager_->GetVerifiedDeviceId(hdl).empty()
+             ? (source_address.empty() ? "unknown" : source_address)
+             : transmission_manager_->GetVerifiedDeviceId(hdl)});
+    auto pair = principal;
+    pair.push_back(device_id);
+    const auto retry = device_auth_limiter_->Verify(
+        principal.dump(), pair.dump(), [] { return false; },
+        DeviceAuthLimiter::Operation::DeviceLogin);
+    if (retry.retry_after > 0) failure["retry_after"] = retry.retry_after;
+    AuditLogin(account_username, device_id, "captcha_fail", source_address, "",
+               std::string("state=") +
+                   failure["captcha_ticket_state"].get<std::string>());
+    send_msg_(hdl, failure);
+    return false;
+  }
+
+  captcha_gates_.erase(hdl);
+  SetFailure(failure, "CAPTCHA_REQUIRED", "captcha_required");
+  failure["captcha_ticket_state"] = "missing";
+  LOG_WARN("Device [{}] login rejected: no captcha ticket", device_id);
+  AuditLogin(account_username, device_id, "captcha_fail", source_address, "",
+             "state=missing");
+  send_msg_(hdl, failure);
+  return false;
+}
+
+void SignalNegotiation::FinishLoginTicket(
+    websocketpp::connection_hdl hdl, json& message,
+    const std::string& device_id, const std::string& login_public_key,
+    const std::string& source_address) {
+  const auto account = device_db_manager_->GetAccountOfDevice(device_id);
+  const std::string account_username = account.value_or("");
+  const auto gate = captcha_gates_.find(hdl);
+  if (gate != captcha_gates_.end()) {
+    if (gate->second.device_id == device_id) {
+      const int days = DeviceTicketDays();
+      // Solving a puzzle always yields a brand-new token; a routine login only
+      // slides the existing expiry. Either way the device ends up exempt.
+      if (!gate->second.used_device_ticket) {
+        if (account) {
+          const auto issued = device_db_manager_->IssueDeviceLoginTicket(
+              device_id, *account, login_public_key, days);
+          if (issued) {
+            message["device_login_ticket"] = issued->token;
+            message["device_login_ticket_expires_at"] = issued->expires_at;
+            AuditLogin(*account, device_id, "ticket_issued", source_address, "");
+          } else {
+            LOG_WARN("Failed to issue a device login ticket for [{}]",
+                     device_id);
+          }
+        }
+      } else if (!device_db_manager_->TouchDeviceLoginTicket(device_id,
+                                                             days)) {
+        LOG_WARN("Failed to renew the device login ticket for [{}]", device_id);
+      } else {
+        const auto info = device_db_manager_->GetDeviceLoginTicket(device_id);
+        if (info) message["device_login_ticket_expires_at"] = info->expires_at;
+      }
+    }
+    captcha_gates_.erase(gate);
+  }
+  AuditLogin(account_username, device_id, "login_ok", source_address, "",
+             message.value("account_verified", false) ? "" : "account_gate");
+}
+
+void SignalNegotiation::AuditLogin(const std::string& account_username,
+                                   const std::string& device_id,
+                                   const std::string& event,
+                                   const std::string& source_address,
+                                   const std::string& client_platform,
+                                   const std::string& detail) {
+  if (!DeviceDBManager::IsKnownLoginEvent(event)) return;
+  // Auditing is best effort: a full disk or a locked database must never turn
+  // a successful login into a failure.
+  if (!device_db_manager_->RecordLoginAudit(account_username, device_id, event,
+                                            source_address, client_platform,
+                                            detail)) {
+    LOG_WARN("Failed to record login audit event [{}] for [{}]", event,
+             device_id);
+  }
+}
+
+json SignalNegotiation::BuildContactList(const std::string& account_username) {
+  json contacts = json::array();
+  if (account_username.empty()) return contacts;
+  const auto entries =
+      device_db_manager_->ListAccountContacts(account_username);
+  std::vector<std::string> ids;
+  ids.reserve(entries.size());
+  for (const auto& contact : entries) ids.push_back(contact.device_id);
+  std::map<std::string, bool> live;
+  for (const auto& entry : device_db_manager_->BatchQueryOnline(ids))
+    live[entry.first] = entry.second;
+  for (const auto& contact : entries) {
+    const auto it = live.find(contact.device_id);
+    contacts.push_back(
+        {{"device_id", contact.device_id},
+         {"relation", contact.relation},
+         {"online", it != live.end() && it->second},
+         {"last_connected_at", contact.last_connected_at},
+         {"alias", contact.alias},
+         {"group", contact.group_name}});
+  }
+  return contacts;
+}
+
 bool SignalNegotiation::revoke_reconnect_credential(websocketpp::connection_hdl hdl) {
   const auto id = transmission_manager_->GetUserId(hdl);
   const bool revoked = ShouldTrackClientInfo(id) &&
@@ -827,6 +1016,309 @@ bool SignalNegotiation::revoke_reconnect_credential(websocketpp::connection_hdl 
   if (!revoked) reply["reason"] = "Unable to revoke reconnect credential";
   send_msg_(hdl, reply);
   return revoked;
+}
+
+// ---- Account management messages --------------------------------------------
+
+namespace {
+
+bool ValidContactLabel(const std::string& value) {
+  // 32 bytes, no control characters: the alias is rendered by clients and the
+  // admin console, so anything that could break a line or a JSON consumer is
+  // rejected here rather than escaped five times downstream.
+  if (value.size() > 32) return false;
+  for (unsigned char c : value) {
+    if (c < 0x20 || c == 0x7f) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool SignalNegotiation::update_contact(websocketpp::connection_hdl hdl,
+                                       const json& j) {
+  json reply = {{"type", "update_contact"}, {"status", "fail"}};
+  std::string request_id;
+  if (GetStringField(j, "request_id", request_id) && !request_id.empty())
+    reply["request_id"] = request_id;
+  const auto user_id = transmission_manager_->GetUserId(hdl);
+  reply["user_id"] = user_id;
+  if (!AccountsEnabled() || user_id.empty() || !IsAccountVerified(hdl)) {
+    reply["reason"] = "Not authenticated";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  std::string device_id;
+  if (!GetStringField(j, "device_id", device_id) || device_id.empty() ||
+      device_id.size() > 128 || device_id.find('\0') != std::string::npos) {
+    reply["reason"] = "Missing or invalid device_id";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  reply["device_id"] = device_id;
+  // Absent means "leave unchanged"; an empty string explicitly clears it.
+  std::string alias;
+  std::string group;
+  bool has_alias = false, has_group = false;
+  if (j.contains("alias")) {
+    if (!GetStringField(j, "alias", alias) || !ValidContactLabel(alias)) {
+      reply["reason"] = "Invalid alias";
+      send_msg_(hdl, reply);
+      return true;
+    }
+    has_alias = true;
+  }
+  if (j.contains("group")) {
+    if (!GetStringField(j, "group", group) || !ValidContactLabel(group)) {
+      reply["reason"] = "Invalid group";
+      send_msg_(hdl, reply);
+      return true;
+    }
+    has_group = true;
+  }
+  if (!has_alias && !has_group) {
+    reply["reason"] = "Nothing to update";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  const auto account = device_db_manager_->GetAccountOfDevice(
+      BaseDeviceId(user_id));
+  if (!account) {
+    reply["reason"] = "Device is not bound to an account";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  // Only an existing entry of this account may be edited; the address book is
+  // not a place to attach arbitrary device IDs.
+  bool known = false;
+  std::string current_alias, current_group;
+  for (const auto& contact :
+       device_db_manager_->ListAccountContacts(*account)) {
+    if (contact.device_id == device_id) {
+      known = true;
+      current_alias = contact.alias;
+      current_group = contact.group_name;
+      break;
+    }
+  }
+  if (!known) {
+    reply["reason"] = "Unknown contact";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  const bool ok = device_db_manager_->UpdateAccountContact(
+      *account, device_id, has_alias ? alias : current_alias,
+      has_group ? group : current_group);
+  reply["status"] = ok ? "success" : "fail";
+  if (!ok) reply["reason"] = "Failed to update contact";
+  send_msg_(hdl, reply);
+  return true;
+}
+
+bool SignalNegotiation::contacts_sync(websocketpp::connection_hdl hdl,
+                                      const json& j) {
+  (void)j;
+  json reply = {{"type", "contacts_sync"}, {"status", "fail"}};
+  const auto user_id = transmission_manager_->GetUserId(hdl);
+  reply["user_id"] = user_id;
+  const auto account = user_id.empty()
+                           ? std::optional<std::string>()
+                           : device_db_manager_->GetAccountOfDevice(
+                                 BaseDeviceId(user_id));
+  if (!AccountsEnabled() || !account) {
+    reply["reason"] = "Not authenticated";
+    reply["account_contacts"] = json::array();
+    send_msg_(hdl, reply);
+    return true;
+  }
+  // A sync is also a reminder to record the caller's own member row: a device
+  // that logged in before the address book existed would otherwise stay absent.
+  device_db_manager_->UpsertAccountContact(*account, BaseDeviceId(user_id),
+                                           "member", 0);
+  reply["status"] = "success";
+  reply["account_contacts"] = BuildContactList(*account);
+  send_msg_(hdl, reply);
+  return true;
+}
+
+bool SignalNegotiation::list_devices(websocketpp::connection_hdl hdl,
+                                     const json& j) {
+  (void)j;
+  json reply = {{"type", "list_devices"}, {"status", "fail"}, {"devices", json::array()}};
+  const auto user_id = transmission_manager_->GetUserId(hdl);
+  reply["user_id"] = user_id;
+  const auto account = user_id.empty()
+                           ? std::optional<std::string>()
+                           : device_db_manager_->GetAccountOfDevice(
+                                 BaseDeviceId(user_id));
+  if (!AccountsEnabled() || !account) {
+    reply["reason"] = "Not authenticated";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  std::vector<std::string> ids;
+  for (const auto& id : device_db_manager_->GetAccountDevices(*account))
+    ids.push_back(id);
+  std::map<std::string, bool> live;
+  for (const auto& entry : device_db_manager_->BatchQueryOnline(ids))
+    live[entry.first] = entry.second;
+  json devices = json::array();
+  std::string self = BaseDeviceId(user_id);
+  for (const auto& id : ids) {
+    const auto contact = [&]() -> std::optional<AccountContact> {
+      for (const auto& entry : device_db_manager_->ListAccountContacts(*account))
+        if (entry.device_id == id) return entry;
+      return std::nullopt;
+    }();
+    const auto key = device_db_manager_->ReadLoginPublicKey(id);
+    devices.push_back(
+        {{"device_id", id},
+         {"alias", contact ? contact->alias : std::string()},
+         {"group", contact ? contact->group_name : std::string()},
+         {"online", live[id]},
+         {"last_connected_at", contact ? contact->last_connected_at : 0},
+         {"key_bound", key.has_value() && !key->empty()},
+         {"self", id == self}});
+  }
+  reply["status"] = "success";
+  reply["devices"] = std::move(devices);
+  send_msg_(hdl, reply);
+  return true;
+}
+
+bool SignalNegotiation::revoke_device(websocketpp::connection_hdl hdl,
+                                      const json& j) {
+  json reply = {{"type", "revoke_device"}, {"status", "fail"}};
+  std::string request_id;
+  if (GetStringField(j, "request_id", request_id) && !request_id.empty())
+    reply["request_id"] = request_id;
+  const auto user_id = transmission_manager_->GetUserId(hdl);
+  reply["user_id"] = user_id;
+  std::string target;
+  if (!GetStringField(j, "device_id", target) || target.empty() ||
+      target.size() > 128 || target.find('\0') != std::string::npos) {
+    reply["reason"] = "Missing or invalid device_id";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  target = BaseDeviceId(target);
+  reply["device_id"] = target;
+  if (!AccountsEnabled() || user_id.empty() || !IsAccountVerified(hdl)) {
+    reply["reason"] = "Not authenticated";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  const auto account = device_db_manager_->GetAccountOfDevice(
+      BaseDeviceId(user_id));
+  const auto target_account = device_db_manager_->GetAccountOfDevice(target);
+  if (!account || !target_account || *account != *target_account) {
+    // Same answer whether the device is unknown, unbound or someone else's.
+    reply["reason"] = "Unknown device";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  // Revocation is one logical deletion: the binding, the key, the reconnect
+  // credential and the captcha exemption all have to go together, otherwise the
+  // device keeps a path back in.
+  const bool unbound = device_db_manager_->UnbindAccountDevice(target);
+  const bool key_cleared = device_db_manager_->ClearLoginPublicKey(target);
+  device_db_manager_->RevokeReconnectCredential(target);
+  device_db_manager_->DeleteDeviceLoginTicket(target);
+  if (!unbound || !key_cleared) {
+    reply["reason"] = "Failed to revoke device";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  AuditLogin(*account, target, "device_revoked", "", "",
+             "by=" + BaseDeviceId(user_id));
+  reply["status"] = "success";
+  send_msg_(hdl, reply);
+  return true;
+}
+
+bool SignalNegotiation::change_account_password(
+    websocketpp::connection_hdl hdl, const json& j,
+    const std::string& source_address, const CredentialDispatch& dispatch) {
+  json message = {{"type", "change_account_password"}, {"status", "fail"}};
+  std::string request_id;
+  if (GetStringField(j, "request_id", request_id) && !request_id.empty())
+    message["request_id"] = request_id;
+  const auto user_id = transmission_manager_->GetUserId(hdl);
+  message["user_id"] = user_id;
+  if (!AccountsEnabled() || user_id.empty() || !IsAccountVerified(hdl)) {
+    message["reason"] = "Not authenticated";
+    send_msg_(hdl, message);
+    return true;
+  }
+  const auto account = device_db_manager_->GetAccountOfDevice(
+      BaseDeviceId(user_id));
+  if (!account) {
+    message["reason"] = "Device is not bound to an account";
+    send_msg_(hdl, message);
+    return true;
+  }
+  std::string old_password, new_password;
+  if (!GetStringField(j, "old_password", old_password) ||
+      !GetStringField(j, "new_password", new_password)) {
+    message["reason"] = "Missing old_password or new_password";
+    send_msg_(hdl, message);
+    return true;
+  }
+  if (old_password == new_password) {
+    message["reason"] = "The new password must differ from the old one";
+    send_msg_(hdl, message);
+    return true;
+  }
+  // The same format rule the account gate enforces on creation.
+  if (new_password.size() < 8 || new_password.size() > 64 ||
+      new_password.find('\0') != std::string::npos) {
+    message["reason"] = "Password must be 8-64 characters";
+    send_msg_(hdl, message);
+    return true;
+  }
+  RunCredentialWork(
+      hdl, source_address, message,
+      [this, hdl, account = *account, user_id, old_password, new_password,
+       message]() -> std::function<void()> {
+        const auto verified =
+            device_db_manager_->VerifyAccount(account, old_password);
+        return [this, hdl, account, user_id, new_password, message,
+                verified]() mutable {
+          if (hdl.expired() ||
+              transmission_manager_->GetUserId(hdl) != user_id)
+            return;
+          if (!verified) {
+            message["reason"] = "Incorrect account password";
+            AuditLogin(account, BaseDeviceId(user_id), "password_changed", "",
+                       "", "result=verify_failed");
+            send_msg_(hdl, message);
+            return;
+          }
+          if (!device_db_manager_->ResetAccountPassword(account, new_password)) {
+            message["reason"] = "Failed to update password";
+            send_msg_(hdl, message);
+            return;
+          }
+          // Every other device loses its exemptions: the new password is a new
+          // trust anchor, so old bindings, keys, tickets and reconnect
+          // credentials on this account are all invalidated. The initiating
+          // device keeps its binding so the user is not thrown out mid-session.
+          const auto keep = BaseDeviceId(user_id);
+          for (const auto& device_id :
+               device_db_manager_->GetAccountDevices(account)) {
+            if (device_id == keep) continue;
+            device_db_manager_->UnbindAccountDevice(device_id);
+            device_db_manager_->ClearLoginPublicKey(device_id);
+            device_db_manager_->RevokeReconnectCredential(device_id);
+          }
+          device_db_manager_->DeleteDeviceLoginTicketsForAccount(account, keep);
+          AuditLogin(account, keep, "password_changed", "", "", "by=self");
+          message["status"] = "success";
+          send_msg_(hdl, message);
+        };
+      },
+      dispatch);
+  return true;
 }
 
 bool SignalNegotiation::client_info(websocketpp::connection_hdl hdl,
