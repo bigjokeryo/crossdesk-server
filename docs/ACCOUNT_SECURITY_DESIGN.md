@@ -420,6 +420,9 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 - [ ] 替换 Lucky 证书文件后 60s 内服务端日志出现新的 TLS 重载记录，已有连接不断
 - [ ] coturn 启动成功且使用新证书（`turn.log` 无 cert 错误）
 - [ ] `/stats` 可访问；`/api/admin/login` 缺 `captcha_ticket` 时要求拼图
+- [ ] 浏览器打开后台登录页能看到拼图（主图 + 可拖动的拼图块），拖动后自动提交校验并登录成功
+- [ ] 后台登录在不带 `captcha_ticket` 时返回 400 `captcha_required`，带有效票据返回 200 且下发 `cd_admin_session`
+- [ ] 同一张票只能用一次：第二次提交同一 `captcha_ticket` 返回 400 `captcha_required`
 - [ ] 首次设备登录返回 `CAPTCHA_REQUIRED`，过拼图后登录成功且回包含 `device_login_ticket`
 - [ ] 带设备票据再登录 **不再**弹拼图；删掉本地 `identity.json` 后必须重拼图
 - [ ] 同账号两台设备互连不需要密码（含目标设过密码/改过密码/首次连接三种情况）
@@ -445,6 +448,7 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 | R8 | 国内环境拉不到 `docker.io` 镜像 | `CROSSDESK_CAPTCHA_IMAGE` 可覆盖为 `docker.1ms.run/...` 镜像前缀；sidecar 不得外网可达 |
 | R9 | 服务端与 sidecar 版本耦合（答案格式可能变） | 镜像固定 `1.0.5`；已按实测契约对齐（`code:200` 信封、蛇形字段名、`value` 为 `"x,y"` 绝对坐标）；`check-data` 只认 `data == "ok"`，其它一律按未通过；sidecar 不可达时失败关闭（登录被拒）而不是放行 |
 | R10 | sidecar 无健康探测（self-check 损坏、scratch 无 shell） | 只能保证启动顺序（`service_started`），不保证就绪；sidecar 起得慢或崩溃时表现为登录被拒。部署验证清单要求先手工 `curl /api/v1/public/get-data?id=slide-default` 确认 200 再放流量 |
+| R11 | 拼图答案是拼图块在主图里的**真实落点**（`Block.X,Block.Y`），不是接口返回的 `display_x/display_y`（后者只是拼图块在展示区的位置） | 客户端必须提交拼图块被拖到的绝对坐标；平台侧联调时不要拿 `display_x/display_y` 当答案（两者不同，会导致恒 `challenge_mismatch`）。容差 `padding=4`，且一次 `check-data` 即消费 challenge，答错必须重新取题 |
 
 ---
 
@@ -462,3 +466,16 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 - 违规时的对外文案统一为 `Password must be 8-64 characters with upper, lower and digit`（`PasswordPolicy::RuleText()`）。
 
 历史差异（本次已消除）：后台建号/重置原本是 8..128 且只要求「字母+数字」，`change_account_password` 只查 8..64，两边不一致，导致一边能设、另一边拒绝。设备永久密码的 `ValidPermanentPassword`（8..64 + 大小写 + 数字）规则本来就更严，**不随本次改动变化**。
+
+## 13. 拼图人工/联调验证方法（附）
+
+后台登录页已内置拼图控件；需要在**不依赖浏览器**的情况下验证拼图链路时，按下面步骤用真实 sidecar 走一遍（已实测通过）：
+
+1. 起服务端并指向真实 sidecar（`CROSSDESK_CAPTCHA_ADDR=127.0.0.1:8080`、`CROSSDESK_CAPTCHA_BUILDER=slide-default`、`ADMIN_USERNAME`/`ADMIN_PASSWORD` 打开后台）。
+2. `GET /api/captcha/challenge` 拿一道题，把 `master_image` / `tile_image` 用 base64 解出落到文件（**裸 base64，没有 `data:` 前缀**）。
+3. 在 `master.jpg` 上找缺口：缺口是拼图块被均匀压暗后贴上去的，把「局部中值亮度 − 像素亮度」阈值化，取**尺寸与拼图块不透明外接框相同**的那块暗斑，其左边界减拼图块不透明外接框左边界即为 `Block.X`（`Block.Y` 同理）。注意：不能直接用 `display_x/display_y`，也不能只做 NCC 模板匹配（缺口是原图内容的压暗副本，与拼图块纹理天然歧义）。
+4. `POST /api/captcha/verify`，body `{"challenge_id":"<id>","value":"<Block.X>,<Block.Y>"}`，成功回 `{"ticket":"<43 字符>","expires_in":300}`。
+5. `POST /api/admin/login`，body 带上 `captcha_ticket`，成功回 `{"ok":true}` 且下发 `Set-Cookie: cd_admin_session=...`；**同一张票再提交一次必须回 400 `captcha_required`**（单次使用）。
+
+后台登录**不写 `login_audit`**（该表只记设备侧事件，由 `signal_negotiation.cpp` 的 `AuditLogin` 写入），所以验证后台登录只能看 HTTP 响应与 `cd_admin_session` cookie，不要去找审计记录。
+
