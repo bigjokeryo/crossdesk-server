@@ -1,6 +1,7 @@
 #include "admin_controller.h"
 #include "session_recovery.h"
 #include "notification_service.h"
+#include "captcha_service.h"
 #include "log.h"
 
 #include <algorithm>
@@ -399,6 +400,10 @@ AdminHttpResponse AdminController::Handle(const AdminHttpRequest& request) {
 
   if (path == "/api/admin/risk") return HandleRiskControl(request);
 
+  if (path == "/api/admin/login-audit") {
+    return HandleLoginAudit(request);
+  }
+
   if (path == "/api/admin/accounts" ||
       path.rfind("/api/admin/accounts/", 0) == 0) {
     return HandleAccounts(request);
@@ -726,6 +731,23 @@ AdminHttpResponse AdminController::HandleLogin(
     return ErrorResponse(400, "invalid_json");
   }
 
+  // The puzzle is an extra gate in front of the password, not a replacement:
+  // a stolen session cookie still fails here, and a solved puzzle alone grants
+  // nothing. The ticket is single-use and bound to the caller's address bucket.
+  if (captcha_ && captcha_->Enabled()) {
+    if (!body.contains("captcha_ticket") || !body["captcha_ticket"].is_string()) {
+      return ErrorResponse(400, "captcha_required");
+    }
+    const auto ticket = body["captcha_ticket"].get<std::string>();
+    if (!CaptchaService::LooksLikeToken(ticket) ||
+        !captcha_->ConsumeTicket(ticket, request.source_address)) {
+      auto response = JsonResponse(400, {{"ok", false},
+                                         {"error", "captcha_required"}});
+      response.headers.push_back({"Cache-Control", "no-store"});
+      return response;
+    }
+  }
+
   const auto result = auth_->Login(body["username"].get<std::string>(),
                                     body["password"].get<std::string>(),
                                     request.source_address);
@@ -761,9 +783,39 @@ AdminHttpResponse AdminController::HandleLogout(
   return response;
 }
 
-AdminHttpResponse AdminController::HandleStats(
+AdminHttpResponse AdminController::HandleLoginAudit(
     const AdminHttpRequest& request) {
-  if (request.method != "GET") {
+  if (request.method != "GET") return ErrorResponse(405, "method_not_allowed");
+  if (!db_) return ErrorResponse(503, "audit_unavailable");
+  const auto params = ParseQueryParams(ResourceQuery(request.resource));
+  const auto account = QueryStringParam(params, "account");
+  const auto device = QueryStringParam(params, "device");
+  const auto event = QueryStringParam(params, "event");
+  if (account.size() > 128 || device.size() > 128 || event.size() > 64)
+    return ErrorResponse(400, "invalid_request");
+  const size_t limit = QuerySizeParam(params, "limit", 50, 200);
+  const size_t offset = QuerySizeParam(params, "offset", 0, 40000);
+  auto items = json::array();
+  for (const auto& entry :
+       db_->ListLoginAudit(account, device, event, limit, offset)) {
+    items.push_back({{"id", entry.id},
+                     {"account", entry.account_username},
+                     {"device_id", entry.device_id},
+                     {"event", entry.event},
+                     {"source_address", entry.source_address},
+                     {"client_platform", entry.client_platform},
+                     {"detail", entry.detail},
+                     {"created_at", entry.created_at}});
+  }
+  return JsonResponse(200, {{"ok", true},
+                            {"items", items},
+                            {"total", db_->CountLoginAudit(account, device, event)},
+                            {"offset", offset},
+                            {"limit", limit}});
+}
+
+AdminHttpResponse AdminController::HandleStats(
+    const AdminHttpRequest& request) {  if (request.method != "GET") {
     return ErrorResponse(405, "method_not_allowed");
   }
 

@@ -109,7 +109,8 @@ void SetJsonResponse(server::connection_ptr con,
 // session yet must be able to fetch a puzzle. Keep the surface to exactly two
 // resources so nothing else accidentally becomes reachable pre-auth.
 bool IsCaptchaRoute(const std::string& resource) {
-  return resource == "/captcha/challenge" || resource == "/captcha/verify";
+  return resource == "/api/captcha/challenge" ||
+         resource == "/api/captcha/verify";
 }
 
 void SetAdminResponse(server::connection_ptr con,
@@ -296,6 +297,11 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
       db_path, DeviceDBManager::OpenMode::ReadOnly, routes);
   admin_controller_->SetNotificationService(notification_service_.get());
   admin_controller_->SetAuthLimiter(signal_negotiation_->AuthLimiter());
+  // The console shares the signaling service's captcha instance: one ticket
+  // store, one address-bucket policy, and the puzzle routes stay on the socket
+  // the browser already has open.
+  admin_controller_->SetCaptchaService(captcha_service_);
+  admin_read_controller_->SetCaptchaService(captcha_service_);
   admin_controller_->SetDeviceDataCleanupCallback([this](const std::string& id) {
     signal_negotiation_->ForgetPasswordChangeResults(id);
   });
@@ -1151,7 +1157,7 @@ AdminHttpResponse SignalServer::HandleCaptcha(const AdminHttpRequest& request) {
     response.headers.push_back({"Access-Control-Max-Age", "600"});
     return response;
   }
-  if (request.resource == "/captcha/challenge") {
+  if (request.resource == "/api/captcha/challenge") {
     if (request.method != "GET" && request.method != "POST") {
       return CaptchaError(405, "method_not_allowed");
     }
@@ -1175,7 +1181,7 @@ AdminHttpResponse SignalServer::HandleCaptcha(const AdminHttpRequest& request) {
                        {"ttl_seconds", challenge->ttl_seconds},
                        {"builder", captcha_service_->config().builder}});
   }
-  // /captcha/verify
+  // /api/captcha/verify
   if (request.method != "POST") {
     return CaptchaError(405, "method_not_allowed");
   }

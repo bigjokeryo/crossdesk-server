@@ -16,6 +16,7 @@
 
 class NotificationService;
 class SessionRecovery;
+class CaptchaService;
 
 struct AdminHttpRequest {
   std::string method;
@@ -57,6 +58,12 @@ class AdminController {
   nlohmann::json GetPublicStats() const { return BuildStats(); }
   void SetSessionRecovery(SessionRecovery* recovery) { recovery_ = recovery; }
   void SetAuthLimiter(std::shared_ptr<DeviceAuthLimiter> limiter) { auth_limiter_ = std::move(limiter); }
+  // Server-side captcha fetch rather than a browser token: the console posts the
+  // puzzle picture through this controller, so the sidecar never has to be
+  // reachable from the client's network.
+  void SetCaptchaService(std::shared_ptr<CaptchaService> captcha) {
+    captcha_ = std::move(captcha);
+  }
 
  private:
   AdminHttpResponse HandleAdminPage();
@@ -69,6 +76,7 @@ class AdminController {
   AdminHttpResponse HandleDeviceData(const AdminHttpRequest& request);
   AdminHttpResponse HandleRiskControl(const AdminHttpRequest& request);
   AdminHttpResponse HandleAccounts(const AdminHttpRequest& request);
+  AdminHttpResponse HandleLoginAudit(const AdminHttpRequest& request);
 
   bool IsAuthorized(const AdminHttpRequest& request);
   nlohmann::json BuildStats() const;
@@ -90,6 +98,7 @@ class AdminController {
   NotificationService* notifications_ = nullptr;
   SessionRecovery* recovery_ = nullptr;
   std::shared_ptr<DeviceAuthLimiter> auth_limiter_;
+  std::shared_ptr<CaptchaService> captcha_;
 };
 
 #endif  // _ADMIN_CONTROLLER_H_
