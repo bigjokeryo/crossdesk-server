@@ -68,8 +68,14 @@
       'Account deleted.': '账号已删除。',
       'Reset password': '重置密码',
       'Delete': '删除',
-      'New password for {username}:': '请输入 {username} 的新密码：',
+      'Show password': '显示密码',
+      'Hide password': '隐藏密码',
+      'New password': '新密码',
+      'Set a new password for {username}': '为 {username} 设置新密码',
+      'Confirm': '确认',
+      'Cancel': '取消',
       'Delete account {username}? Its devices will be unbound.': '删除账号 {username}？其设备将被解绑。',
+      'Not available for accounts created before this version.': '该账号创建于旧版本，密码不可显示。',
 
       'Announcements': '公告管理',
       'New announcement': '新建公告', 'Edit announcement': '编辑公告',
@@ -301,6 +307,7 @@
       renderDataPreview();
       renderAnnouncements();
       renderRisk();
+      renderAccounts();
     }
 
     function updateRefreshTime() {
@@ -1655,7 +1662,47 @@
     for (const id of ['filter-scope', 'filter-kind']) riskElement(id).addEventListener('change', () => { ++riskSerial; riskOffset = 0; loadRisk(); });
 
     const accountsElement = id => document.getElementById(`accounts-${id}`);
+    const svgNamespace = 'http://www.w3.org/2000/svg';
     let accountsItems = [], accountsSerial = 0, accountsBusy = false, accountsLoading = false;
+    let accountsResetUser = null, accountsResetDraft = '', accountsResetError = '';
+    // Revealed passwords live only in this tab: username -> {password, shown, unavailable}.
+    const accountsReveals = new Map();
+    function validAccountPassword(password) {
+      return password.length >= 8 && password.length <= 128 && /[a-z]/i.test(password) && /[0-9]/.test(password);
+    }
+    function passwordToggleIcon(revealed) {
+      const svg = document.createElementNS(svgNamespace, 'svg');
+      const attributes = {class: 'icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true'};
+      for (const [name, value] of Object.entries(attributes)) svg.setAttribute(name, value);
+      const shapes = revealed
+        ? [['path', {d: 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z'}], ['circle', {cx: '12', cy: '12', r: '3'}]]
+        : [['path', {d: 'M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24'}],
+           ['line', {x1: '1', y1: '1', x2: '23', y2: '23'}]];
+      for (const [tag, shapeAttributes] of shapes) {
+        const shape = document.createElementNS(svgNamespace, tag);
+        for (const [name, value] of Object.entries(shapeAttributes)) shape.setAttribute(name, value);
+        svg.append(shape);
+      }
+      return svg;
+    }
+    function renderPasswordToggle(button, revealed) {
+      const key = revealed ? 'Hide password' : 'Show password';
+      button.dataset.i18nAriaLabel = key;
+      button.dataset.i18nTitle = key;
+      button.setAttribute('aria-label', t(key));
+      button.setAttribute('title', t(key));
+      button.setAttribute('aria-pressed', String(revealed));
+      button.replaceChildren(passwordToggleIcon(revealed));
+    }
+    function bindPasswordToggle(button, input) {
+      renderPasswordToggle(button, input.type === 'text');
+      button.addEventListener('click', () => {
+        const revealed = input.type === 'password';
+        input.type = revealed ? 'text' : 'password';
+        renderPasswordToggle(button, revealed);
+      });
+    }
     async function accountsRequest(url, options = {}) {
       const response = await fetch(url, {...options, credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(12000)});
       if (response.status === 401) { showLogin(''); throw new Error('unauthorized'); }
@@ -1663,12 +1710,118 @@
       if (!response.ok) throw new Error(result.error || 'accounts_unavailable');
       return result;
     }
+    function focusAccountResetTrigger(username) {
+      if (!username) return;
+      for (const button of accountsElement('rows').querySelectorAll('button[data-account-reset]')) {
+        if (button.dataset.accountReset === username) { button.focus(); return; }
+      }
+    }
+    function closeAccountReset() {
+      const previous = accountsResetUser;
+      accountsResetUser = null; accountsResetDraft = ''; accountsResetError = '';
+      renderAccounts();
+      focusAccountResetTrigger(previous);
+    }
+    function accountResetRow(item) {
+      const row = document.createElement('tr');
+      row.className = 'accounts-reset-row';
+      const cell = document.createElement('td');
+      cell.colSpan = 5;
+      const form = document.createElement('form');
+      form.className = 'accounts-reset';
+      const label = document.createElement('label');
+      label.className = 'accounts-reset-label';
+      const caption = document.createElement('span');
+      caption.textContent = t('Set a new password for {username}', {username: item.username});
+      const field = document.createElement('span');
+      field.className = 'accounts-password-field';
+      const input = document.createElement('input');
+      input.id = 'accounts-reset-password';
+      input.type = 'password'; input.minLength = 8; input.maxLength = 128;
+      input.autocomplete = 'new-password'; input.value = accountsResetDraft;
+      input.disabled = accountsBusy;
+      input.setAttribute('aria-label', t('New password'));
+      const toggle = document.createElement('button');
+      toggle.type = 'button'; toggle.className = 'password-toggle';
+      bindPasswordToggle(toggle, input);
+      field.append(input, toggle);
+      label.append(caption, field);
+      const actions = document.createElement('div');
+      actions.className = 'accounts-reset-actions';
+      const confirmButton = document.createElement('button');
+      confirmButton.type = 'submit'; confirmButton.className = 'primary';
+      confirmButton.textContent = t('Confirm'); confirmButton.disabled = accountsBusy;
+      const cancelButton = document.createElement('button');
+      cancelButton.type = 'button'; cancelButton.textContent = t('Cancel');
+      cancelButton.disabled = accountsBusy;
+      actions.append(confirmButton, cancelButton);
+      const error = document.createElement('div');
+      error.id = 'accounts-reset-error'; error.className = 'error';
+      error.setAttribute('role', 'alert');
+      form.append(label, actions, error);
+      cell.append(form); row.append(cell);
+      input.addEventListener('input', () => {
+        accountsResetDraft = input.value;
+        accountsResetError = '';
+        setMessage('accounts-reset-error', '');
+      });
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (accountsBusy) return;
+        const password = input.value;
+        if (!validAccountPassword(password)) {
+          accountsResetError = 'Invalid account name or password.';
+          setMessage('accounts-reset-error', accountsResetError);
+          input.focus();
+          return;
+        }
+        mutateAccount({action: 'reset', username: item.username, password});
+      });
+      cancelButton.addEventListener('click', closeAccountReset);
+      form.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault(); closeAccountReset();
+      });
+      return {row, input};
+    }
     function renderAccounts() {
       const rows = accountsElement('rows');
+      const focused = document.activeElement;
+      const restoreFocus = Boolean(focused && focused.id === 'accounts-reset-password');
+      const caret = restoreFocus ? focused.selectionStart : null;
       rows.replaceChildren();
+      let resetInput = null;
       for (const item of accountsItems) {
         const row = document.createElement('tr');
         const name = document.createElement('td'); name.textContent = item.username; row.append(name);
+        const password = document.createElement('td');
+        password.className = 'accounts-password-cell';
+        const reveal = accountsReveals.get(item.username);
+        const unavailable = Boolean(reveal && reveal.unavailable) || item.password_revealable === false;
+        const value = document.createElement('span');
+        value.className = 'accounts-password-value';
+        if (reveal && reveal.password) {
+          value.textContent = reveal.shown ? reveal.password : '••••••••';
+          if (reveal.shown) value.classList.add('revealed');
+        } else {
+          value.textContent = '—';
+          value.classList.add('muted');
+        }
+        const revealButton = document.createElement('button');
+        revealButton.type = 'button';
+        revealButton.className = 'password-toggle accounts-reveal';
+        revealButton.dataset.accountReveal = item.username;
+        revealButton.disabled = accountsBusy || unavailable;
+        renderPasswordToggle(revealButton, Boolean(reveal && reveal.shown));
+        if (unavailable) {
+          const unavailableText = t('Not available for accounts created before this version.');
+          revealButton.dataset.i18nTitle = 'Not available for accounts created before this version.';
+          revealButton.setAttribute('title', unavailableText);
+          revealButton.setAttribute('aria-label', unavailableText);
+        }
+        revealButton.addEventListener('click', () => toggleAccountPassword(item.username));
+        password.append(value, revealButton);
+        row.append(password);
         const devices = document.createElement('td'); devices.className = 'muted';
         devices.textContent = item.devices.length ? item.devices.join(', ') : '—'; row.append(devices);
         const created = document.createElement('td');
@@ -1677,10 +1830,14 @@
         const reset = document.createElement('button');
         reset.type = 'button'; reset.textContent = t('Reset password');
         reset.disabled = accountsBusy;
+        reset.dataset.accountReset = item.username;
+        reset.setAttribute('aria-expanded', String(accountsResetUser === item.username));
         reset.addEventListener('click', () => {
-          const password = prompt(t('New password for {username}:', {username: item.username}));
-          if (password == null) return;
-          mutateAccount({action: 'reset', username: item.username, password});
+          accountsResetUser = item.username; accountsResetDraft = ''; accountsResetError = '';
+          setMessage('accounts-error', '');
+          renderAccounts();
+          const field = accountsElement('reset-password');
+          if (field) field.focus();
         });
         const remove = document.createElement('button');
         remove.type = 'button'; remove.className = 'danger'; remove.textContent = t('Delete');
@@ -1690,14 +1847,54 @@
           mutateAccount({action: 'delete', username: item.username});
         });
         actions.append(reset, remove); row.append(actions); rows.append(row);
+        if (item.username === accountsResetUser) {
+          const resetRow = accountResetRow(item);
+          rows.append(resetRow.row);
+          if (accountsResetError) setMessage('accounts-reset-error', accountsResetError);
+          resetInput = resetRow.input;
+        }
       }
       accountsElement('empty').classList.toggle('hidden', accountsItems.length > 0);
+      if (restoreFocus && resetInput) {
+        resetInput.focus();
+        if (caret != null) {
+          try { resetInput.setSelectionRange(caret, caret); } catch (_) {}
+        }
+      }
     }
-    function accountsError(error) {
+    async function toggleAccountPassword(username) {
+      const state = accountsReveals.get(username);
+      if (state && state.password) {
+        accountsReveals.set(username, {...state, shown: !state.shown});
+        renderAccounts();
+        return;
+      }
+      if (accountsBusy) return;
+      try {
+        const session = await accountsRequest('/api/admin/data-session');
+        const data = await accountsRequest(
+          `/api/admin/accounts/${encodeURIComponent(username)}/password/reveal`,
+          {method: 'POST', headers: {'X-CrossDesk-CSRF': session.csrf_token}});
+        accountsReveals.set(username, {password: data.password, shown: true, unavailable: false});
+        setMessage('accounts-error', '');
+      } catch (error) {
+        if (error && error.message === 'password_unavailable') {
+          accountsReveals.set(username, {password: null, shown: false, unavailable: true});
+          setMessage('accounts-error', 'Not available for accounts created before this version.');
+        } else {
+          accountsError(error);
+        }
+      }
+      renderAccounts();
+    }
+    function accountErrorKey(error) {
       const messages = {invalid_account: 'Invalid account name or password.',
         account_exists: 'This account already exists.',
         account_not_found: 'This account does not exist.'};
-      setMessage('accounts-error', messages[error.message] || 'Unable to load or update accounts. Refresh and retry.');
+      return messages[error.message] || 'Unable to load or update accounts. Refresh and retry.';
+    }
+    function accountsError(error) {
+      setMessage('accounts-error', accountErrorKey(error));
     }
     async function loadAccounts() {
       if (currentPage !== 'accounts' || document.hidden || !loginView.classList.contains('hidden') || accountsBusy) return;
@@ -1707,6 +1904,8 @@
         const data = await accountsRequest('/api/admin/accounts');
         if (serial !== accountsSerial || !loginView.classList.contains('hidden')) return;
         accountsItems = data.accounts;
+        const names = new Set(accountsItems.map(item => item.username));
+        for (const name of [...accountsReveals.keys()]) if (!names.has(name)) accountsReveals.delete(name);
         setMessage('accounts-error', '');
         renderAccounts();
       } catch (error) { if (serial === accountsSerial) { accountsError(error); renderAccounts(); } }
@@ -1717,22 +1916,33 @@
       accountsBusy = true; ++accountsSerial;
       accountsElement('form').querySelectorAll('button,input').forEach(element => element.disabled = true);
       renderAccounts(); setMessage('accounts-error', ''); setMessage('accounts-status', '');
+      if (body.action === 'reset') { accountsResetError = ''; setMessage('accounts-reset-error', ''); }
       try {
         const session = await accountsRequest('/api/admin/data-session');
         const headers = {'Content-Type': 'application/json', 'X-CrossDesk-CSRF': session.csrf_token};
         if (body.action === 'create') {
           await accountsRequest('/api/admin/accounts', {method: 'POST', headers, body: JSON.stringify({username: body.username, password: body.password})});
           accountsElement('username').value = ''; accountsElement('password').value = '';
+          accountsElement('password').type = 'password';
+          renderPasswordToggle(accountsElement('password-toggle'), false);
           setMessage('accounts-status', 'Account created.');
         } else if (body.action === 'reset') {
           await accountsRequest(`/api/admin/accounts/${encodeURIComponent(body.username)}/password`, {method: 'POST', headers, body: JSON.stringify({password: body.password})});
+          accountsResetUser = null; accountsResetDraft = ''; accountsResetError = '';
+          accountsReveals.delete(body.username);
           setMessage('accounts-status', 'Password reset.');
         } else {
           await accountsRequest(`/api/admin/accounts/${encodeURIComponent(body.username)}`, {method: 'DELETE', headers});
+          if (body.username === accountsResetUser) { accountsResetUser = null; accountsResetDraft = ''; accountsResetError = ''; }
+          accountsReveals.delete(body.username);
           setMessage('accounts-status', 'Account deleted.');
         }
         if (!loginView.classList.contains('hidden')) return;
-      } catch (error) { if (loginView.classList.contains('hidden')) accountsError(error); }
+      } catch (error) {
+        if (!loginView.classList.contains('hidden')) return;
+        if (body.action === 'reset' && accountsResetUser) accountsResetError = accountErrorKey(error);
+        else accountsError(error);
+      }
       finally {
         accountsBusy = false;
         accountsElement('form').querySelectorAll('button,input').forEach(element => element.disabled = false);
@@ -1744,10 +1954,10 @@
       const username = accountsElement('username').value.toLowerCase().trim();
       const password = accountsElement('password').value;
       const nameOk = /^[a-z0-9_.-]{3,32}$/.test(username);
-      const passwordOk = password.length >= 8 && password.length <= 128 && /[a-z]/i.test(password) && /[0-9]/.test(password);
-      if (!nameOk || !passwordOk) { accountsError({message: 'invalid_account'}); return; }
+      if (!nameOk || !validAccountPassword(password)) { accountsError({message: 'invalid_account'}); return; }
       mutateAccount({action: 'create', username, password});
     });
+    bindPasswordToggle(accountsElement('password-toggle'), accountsElement('password'));
     accountsElement('refresh').addEventListener('click', loadAccounts);
 
     dataElement('query-form').addEventListener('submit', queryDeviceData);

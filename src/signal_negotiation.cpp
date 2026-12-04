@@ -731,6 +731,13 @@ void SignalNegotiation::ApplyAccountGate(websocketpp::connection_hdl hdl,
   const auto password = request.find("account_password");
   if (password != request.end() && password->is_string())
     account_password = password->get<std::string>();
+  LOG_INFO("Account gate input: device=[{}] account_len={} password_len={}",
+           device_id, username.size(), account_password.size());
+  LOG_INFO("Account gate shape: device=[{}] has_device_key={} has_account_key={} has_password_key={} user_id_key={}",
+           device_id, request.contains("device_key") ? 1 : 0,
+           request.contains("account") ? 1 : 0,
+           request.contains("account_password") ? 1 : 0,
+           request.contains("user_id") ? 1 : 0);
 
   bool verified = false;
   std::string error;

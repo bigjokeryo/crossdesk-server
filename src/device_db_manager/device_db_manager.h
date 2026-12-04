@@ -236,6 +236,11 @@ class DeviceDBManager {
   bool DeleteAccount(const std::string& username);
   bool ResetAccountPassword(const std::string& username,
                             const std::string& password);
+  // Fails for accounts created before the sealed copy existed.
+  bool AccountPasswordRevealable(const std::string& username);
+  bool AccountExists(const std::string& username);
+  // Decrypts the sealed copy so the admin console can show the password.
+  std::optional<std::string> RevealAccountPassword(const std::string& username);
   std::optional<std::string> VerifyAccount(const std::string& username,
                                            const std::string& password);
   int CountAccounts();
@@ -267,6 +272,7 @@ class DeviceDBManager {
  private:
   std::chrono::steady_clock::time_point read_deadline_ = (std::chrono::steady_clock::time_point::max)();
   sqlite3* db_;
+  std::string db_path_;
   std::shared_ptr<SessionRoutes> session_routes_;
   int64_t activity_day_ = 0;
   mutable std::recursive_mutex db_mutex_;

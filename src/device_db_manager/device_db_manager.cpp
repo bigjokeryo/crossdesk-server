@@ -1,5 +1,4 @@
 #include "device_db_manager.h"
-#include "controller_identity.h"
 
 #include <openssl/rand.h>
 
@@ -13,6 +12,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+
+#include "account_password_secret.h"
+#include "controller_identity.h"
 
 #include "log.h"
 
@@ -219,7 +221,7 @@ constexpr int64_t kRemoteControlRecoveryWindowSeconds = 120;
 
 DeviceDBManager::DeviceDBManager(const std::string& db_path, OpenMode mode,
                                  std::shared_ptr<SessionRoutes> routes)
-    : db_(nullptr), session_routes_(std::move(routes)) {
+    : db_(nullptr), db_path_(db_path), session_routes_(std::move(routes)) {
   try {
     std::filesystem::path path(db_path);
     if (mode == OpenMode::ReadWrite && !path.parent_path().empty()) {
@@ -425,6 +427,15 @@ void DeviceDBManager::InitDB() {
       "(SELECT 1 FROM devices "
       "WHERE devices.device_id=account_devices.device_id);",
       "initialize server-side accounts");
+
+  // The admin console can reveal an account password, so keep a sealed copy
+  // next to the verifier. Older databases get the column added on upgrade.
+  if (!ColumnExists(db_, "accounts", "password_secret")) {
+    ExecuteSchemaStatement(db_,
+                           "ALTER TABLE accounts ADD COLUMN password_secret "
+                           "TEXT NOT NULL DEFAULT '';",
+                           "add sealed account password column");
+  }
 
   // Older cleanup retained credentials after deleting their presence. Their
   // offline age is unknown, so start a fallback retention period at migration.
@@ -2131,6 +2142,10 @@ bool DeviceDBManager::CreateAccount(const std::string& username,
     LOG_ERROR("Cannot hash account password for {}", username);
     return false;
   }
+  const auto sealed = crossdesk::SealAccountPassword(db_path_, password);
+  if (!sealed) {
+    LOG_WARN("Cannot store a revealable copy of the password of {}", username);
+  }
 
   sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
 
@@ -2151,7 +2166,7 @@ bool DeviceDBManager::CreateAccount(const std::string& username,
   const std::string insert_sql =
       "INSERT INTO accounts (username, " +
       std::string(kAccountSaltColumn) + ", " + kAccountHashColumn +
-      ", created_at) VALUES (?, ?, ?, ?);";
+      ", password_secret, created_at) VALUES (?, ?, ?, ?, ?);";
   bool ok = sqlite3_prepare_v2(db_, insert_sql.c_str(), -1, &insert_stmt,
                                nullptr) == SQLITE_OK;
   if (ok) {
@@ -2160,7 +2175,9 @@ bool DeviceDBManager::CreateAccount(const std::string& username,
                       SQLITE_TRANSIENT);
     sqlite3_bind_text(insert_stmt, 3, record->hash.c_str(), -1,
                       SQLITE_TRANSIENT);
-    sqlite3_bind_int64(insert_stmt, 4, NowSeconds());
+    sqlite3_bind_text(insert_stmt, 4, sealed ? sealed->c_str() : "", -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(insert_stmt, 5, NowSeconds());
     ok = sqlite3_step(insert_stmt) == SQLITE_DONE;
     sqlite3_finalize(insert_stmt);
   }
@@ -2239,6 +2256,10 @@ bool DeviceDBManager::ResetAccountPassword(const std::string& username,
   if (!record) {
     return false;
   }
+  const auto sealed = crossdesk::SealAccountPassword(db_path_, password);
+  if (!sealed) {
+    LOG_WARN("Cannot store a revealable copy of the password of {}", username);
+  }
 
   sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
 
@@ -2246,13 +2267,15 @@ bool DeviceDBManager::ResetAccountPassword(const std::string& username,
   const std::string sql = "UPDATE accounts SET " +
                           std::string(kAccountSaltColumn) +
                           " = ?, " + kAccountHashColumn +
-                          " = ? WHERE username = ?;";
+                          " = ?, password_secret = ? WHERE username = ?;";
   bool ok =
       sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK;
   if (ok) {
     sqlite3_bind_text(stmt, 1, record->salt.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, record->hash.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, sealed ? sealed->c_str() : "", -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, username.c_str(), -1, SQLITE_TRANSIENT);
     ok = sqlite3_step(stmt) == SQLITE_DONE &&
          sqlite3_changes(db_) == 1;
     sqlite3_finalize(stmt);
@@ -2269,6 +2292,64 @@ bool DeviceDBManager::ResetAccountPassword(const std::string& username,
 
   LOG_INFO("Account {} password reset", username);
   return true;
+}
+
+bool DeviceDBManager::AccountPasswordRevealable(const std::string& username) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty()) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT password_secret FROM accounts WHERE "
+                              "username = ?;",
+                         -1, &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+  bool revealable = false;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    revealable = !ColumnText(stmt, 0).empty();
+  }
+  sqlite3_finalize(stmt);
+  return revealable;
+}
+
+bool DeviceDBManager::AccountExists(const std::string& username) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty()) {
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT 1 FROM accounts WHERE username = ?;", -1,
+                         &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+  const bool exists = sqlite3_step(stmt) == SQLITE_ROW;
+  sqlite3_finalize(stmt);
+  return exists;
+}
+
+std::optional<std::string> DeviceDBManager::RevealAccountPassword(
+    const std::string& username) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (db_ == nullptr || username.empty()) {
+    return std::nullopt;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT password_secret FROM accounts WHERE "
+                              "username = ?;",
+                         -1, &stmt, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+  const bool found = sqlite3_step(stmt) == SQLITE_ROW;
+  const std::string sealed = found ? ColumnText(stmt, 0) : std::string();
+  sqlite3_finalize(stmt);
+  if (sealed.empty()) {
+    return std::nullopt;
+  }
+  return crossdesk::OpenAccountPassword(db_path_, sealed);
 }
 
 std::optional<std::string> DeviceDBManager::VerifyAccount(

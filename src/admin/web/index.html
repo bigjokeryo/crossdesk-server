@@ -350,14 +350,14 @@
             <h2 id="accounts-add-title" data-i18n="Create account">Create account</h2>
             <form id="accounts-form" class="accounts-fields">
               <label><span data-i18n="Username">Username</span><input id="accounts-username" maxlength="32" pattern="[A-Za-z0-9_.\-]+" autocomplete="off" required></label>
-              <label><span data-i18n="Password">Password</span><input id="accounts-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></label>
+              <label><span data-i18n="Password">Password</span><span class="accounts-password-field"><input id="accounts-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required><button id="accounts-password-toggle" type="button" class="password-toggle" aria-label="Show password" data-i18n-aria-label="Show password" title="Show password" data-i18n-title="Show password"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></span></label>
               <button id="accounts-create" type="submit" class="primary" data-i18n="Create account">Create account</button>
             </form>
             <p class="muted" data-i18n="Username: 3-32 lowercase letters, digits, dots, underscores or dashes. Password: 8-128 characters with both letters and digits.">Username: 3-32 lowercase letters, digits, dots, underscores or dashes. Password: 8-128 characters with both letters and digits.</p>
             <div id="accounts-status" role="status"></div><div id="accounts-error" class="error" role="alert"></div>
           </section>
           <section class="panel" aria-label="Account list" data-i18n-aria-label="Account list">
-            <div class="table-wrap"><table class="accounts-table"><thead><tr><th data-i18n="Username">Username</th><th data-i18n="Bound devices">Bound devices</th><th data-i18n="Created">Created</th><th data-i18n="Action">Action</th></tr></thead><tbody id="accounts-rows"></tbody></table></div>
+            <div class="table-wrap"><table class="accounts-table"><thead><tr><th data-i18n="Username">Username</th><th data-i18n="Password">Password</th><th data-i18n="Bound devices">Bound devices</th><th data-i18n="Created">Created</th><th data-i18n="Action">Action</th></tr></thead><tbody id="accounts-rows"></tbody></table></div>
             <div id="accounts-empty" class="muted hidden" data-i18n="No accounts yet">No accounts yet</div>
           </section>
         </section>

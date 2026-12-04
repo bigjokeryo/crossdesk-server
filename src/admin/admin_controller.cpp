@@ -590,7 +590,9 @@ AdminHttpResponse AdminController::HandleAccounts(
     for (const auto& info : db_->ListAccounts()) {
       accounts.push_back({{"username", info.username},
                           {"created_at", info.created_at},
-                          {"devices", info.device_ids}});
+                          {"devices", info.device_ids},
+                          {"password_revealable",
+                           db_->AccountPasswordRevealable(info.username)}});
     }
     return JsonResponse(200, {{"enabled", count > 0}, {"accounts", accounts}});
   }
@@ -625,6 +627,29 @@ AdminHttpResponse AdminController::HandleAccounts(
   }
 
   if (path.rfind(kPrefix, 0) != 0) return ErrorResponse(404, "not_found");
+
+  // POST /api/admin/accounts/<name>/password/reveal -> the stored password
+  constexpr char kRevealSuffix[] = "/password/reveal";
+  constexpr size_t kRevealSuffixSize = sizeof(kRevealSuffix) - 1;
+  if (request.method == "POST" && path.size() > kRevealSuffixSize &&
+      path.compare(path.size() - kRevealSuffixSize, kRevealSuffixSize,
+                   kRevealSuffix) == 0) {
+    const std::string username = path.substr(
+        std::string(kPrefix).size(),
+        path.size() - std::string(kPrefix).size() - kRevealSuffixSize);
+    if (!ValidAccountUsername(username))
+      return ErrorResponse(400, "invalid_account");
+    if (!db_->AccountExists(username))
+      return ErrorResponse(404, "account_not_found");
+    if (!db_->AccountPasswordRevealable(username))
+      return ErrorResponse(409, "password_unavailable");
+    const auto password = db_->RevealAccountPassword(username);
+    if (!password) return ErrorResponse(503, "password_unavailable");
+    LOG_INFO("Admin [{}] revealed the password of account [{}]",
+             auth_->Username(), username);
+    return JsonResponse(200, {{"ok", true}, {"password", *password}});
+  }
+
   const std::string suffix = "/password";
   if (request.method == "POST" && path.size() > suffix.size() &&
       path.rfind(suffix, path.size() - suffix.size()) == path.size() - suffix.size()) {
@@ -933,7 +958,10 @@ AdminHttpResponse AdminController::HandleAdminAsset(
   AdminHttpResponse response;
   response.status = 200;
   response.content_type = AdminAssetContentType(file_name);
-  response.headers.push_back({"Cache-Control", "public, max-age=3600"});
+  // The console bundles change with the server build, so a stale stylesheet
+  // would produce broken layouts (for example a reveal button outside the
+  // password field). Never let a browser reuse them.
+  response.headers.push_back({"Cache-Control", "no-store"});
   response.body = std::move(body);
   return response;
 }

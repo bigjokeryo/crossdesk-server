@@ -976,7 +976,8 @@ void SignalServer::OnHttp(websocketpp::connection_hdl hdl) {
   con->defer_http_response();
   state->pending_http = con;
   state->accepted = Clock::now();
-  const bool reader = !admin || request.method != "POST";
+  const bool reader =
+      !admin || (request.method != "POST" && request.method != "DELETE");
   auto* worker = reader ? admin_worker_.get() : application_worker_.get();
   if (!worker->Submit([this, hdl, state, request = std::move(request), admin,
                        reader] {

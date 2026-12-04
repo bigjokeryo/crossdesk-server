@@ -33,13 +33,31 @@
 .risk-pager div { display: flex; gap: 8px; }
 #risk-status:not(:empty) { color: #087f78; margin-top: 12px; font-size: 13px; }
 .accounts-add { padding: 20px; margin-bottom: 20px; }
-.accounts-fields { display: grid; grid-template-columns: 200px minmax(220px, 1.4fr) auto; align-items: end; gap: 12px; margin-top: 16px; }
+.accounts-fields { display: grid; grid-template-columns: minmax(180px, 220px) minmax(200px, 300px) max-content; align-items: end; gap: 12px; margin-top: 16px; }
+.accounts-fields > button { justify-self: start; }
 .accounts-fields label { display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--muted); }
 .accounts-fields input { width: 100%; color: #202d3d; }
-.accounts-table { min-width: 720px; }
+.accounts-table { min-width: 880px; }
 .accounts-table td { vertical-align: middle; padding-top: 13px; padding-bottom: 13px; }
 .accounts-table button { min-height: 32px; font-size: 12px; padding: 5px 10px; white-space: nowrap; margin-right: 8px; }
 #accounts-status:not(:empty) { color: #087f78; margin-top: 12px; font-size: 13px; }
+.accounts-password-field { position: relative; display: block; width: 100%; }
+.accounts-password-field input { width: 100%; padding-right: 42px; }
+.password-toggle { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; min-height: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.password-toggle:hover:not(:disabled) { background: #f1f5f9; border-color: transparent; color: #202d3d; }
+.password-toggle .icon { width: 18px; height: 18px; }
+.accounts-password-cell { display: flex; align-items: center; gap: 8px; }
+.accounts-password-value { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; letter-spacing: 0.02em; user-select: text; word-break: break-all; }
+.accounts-password-value.revealed { color: #0f766e; }
+.accounts-reveal { position: static; transform: none; flex: 0 0 auto; border: 1px solid #dbe4ee; background: #fff; }
+.accounts-table button.accounts-reveal { width: 28px; height: 28px; min-height: 28px; margin-right: 0; padding: 0; }
+.accounts-reveal:disabled { opacity: 0.55; cursor: not-allowed; }
+.accounts-reveal:hover:not(:disabled) { background: #f1f5f9; }
+.accounts-reset-row td { background: #f8fafc; border-top: 1px solid #e4eeed; padding: 14px 18px; }
+.accounts-reset { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
+.accounts-reset-label { display: flex; flex-direction: column; gap: 7px; flex: 0 1 260px; max-width: 320px; font-size: 12px; color: var(--muted); }
+.accounts-reset-actions { display: flex; gap: 8px; }
+.accounts-reset .error { flex-basis: 100%; }
 @media (max-width: 1050px) { .risk-fields { grid-template-columns: 1fr 2fr 1fr; } .risk-fields label:nth-child(4) { grid-column: span 2; } .accounts-fields { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 600px) { .risk-summary { gap: 8px; } .risk-summary .panel { padding: 12px; flex-direction: column; align-items: flex-start; font-size: 11px; } .risk-fields { grid-template-columns: 1fr; } .risk-fields label:nth-child(4) { grid-column: auto; } .risk-add { padding: 16px; } .accounts-fields { grid-template-columns: 1fr; } .accounts-add { padding: 16px; } }
 .announcement-list-panel, .announcement-editor { padding: 20px; }
