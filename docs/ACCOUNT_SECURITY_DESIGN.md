@@ -1,9 +1,11 @@
 # 账号登录体系设计（服务端定型版）
 
-> 状态：设计已定稿，待开发。日期：2026-12-04。
-> 关联代码：`src/signal_negotiation.cpp`、`src/device_db_manager/device_db_manager.cpp`、`src/signal_server.cpp`、`src/admin/`、`compose.yaml`。
+> 状态：Phase 1 服务端已实现并通过测试。日期：2026-12-04。
+> 关联代码：`src/signal_negotiation.cpp`、`src/device_db_manager/`、`src/signal_server.cpp`、`src/captcha_service.cpp`、`src/admin/`、`compose.yaml`。
 >
 > 修订（2026-12-04 二次）：**不做任何旧版本兼容，也不留应急闸门**（项目刚 fork，无历史包袱）。免拼图机制从「仅 unattended 的票据」改为「所有设备共用的长期设备票据」。
+>
+> 修订（2026-12-04 三次，落地回写）：按实际实现修正了接口路径（统一 `/api/captcha/*`）、builder 名（`slide-default`）、未绑定账号设备的票据规则、`visited` 通讯录写入点，并补记两处数据层修复。
 
 ## 0. 决策摘要
 
@@ -33,18 +35,16 @@
 
 ### 1.2 代码影响
 
-`src/signal_negotiation.cpp` 现有 `SameAccountControl(controller_user_id, target_id)` 只在 `password.empty()` 时跳过校验。改为：
+`src/signal_negotiation.cpp` 现有 `SameAccountControl(controller_user_id, target_id)` 只在 `password.empty()` 时跳过校验。改为**无条件**跳过（已实现）：
 
 ```cpp
-// 伪代码
-bool skip_target_password =
-    accounts_enabled && SameAccountControl(controller, target);
-if (!skip_target_password && password.empty()) { 要求密码 }
+// 账号即信任根，password 在这里完全不被读取。
+if (SameAccountControl(user_id, transmission_id)) { on_verified(); return true; }
 ```
 
-即同账号时**无条件**跳过，不再看 `password` 是否为空。同时 `query_user_id_list` 的在线探测也走同一判定。
+两处调用点（`query_user_id_list` 的在线探测、`join_transmission` 的连接授权）都已去掉 `password.empty()` 前置条件。客户端即使还带着上次输入的旧密码也不会被拒，服务端根本不校验它。
 
-`ApplyAccountGate()` 保持结构，但把"同账号重新登录需要密码"的分支去掉：只要 `GetAccountOfDevice(device_id)` 命中且设备密钥校验通过，直接 `account_verified=true`，并下发通讯录。
+`ApplyAccountGate()` 保持结构，但把"同账号重新登录需要密码"的分支去掉：只要 `GetAccountOfDevice(device_id)` 命中，直接 `account_verified=true`，并下发通讯录。
 
 安全边界（必须保留）：
 - 设备密钥是唯一免密凭据；撤销设备 = 删除 `account_devices` 行 + 清空 `devices.login_public_key` + 删 `device_reconnect_credentials` + 删 `device_login_tickets`。
@@ -79,10 +79,12 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 - `alias` / `group_name`：可编辑，客户端上传。
 - **排序不入库**：客户端本地按自己的规则排。
 
-写入时机：
-- `BindAccountDevice()` 成功后 upsert `member` 行。
-- `StartRemoteControlSession()` / `join_transmission` 成功后 upsert 双方的 `visited` 行并刷新 `last_connected_at`。
-- 设备离线保留 180 天（复用 `CROSSDESK_OFFLINE_RETENTION_DAYS`），超期软删 `visited` 行。
+写入时机（已实现）：
+
+- `BindAccountDevice()` 成功后在同一事务里 upsert `member` 行（`relation='member'`，`first_seen_at` 用当前时间），因此早期已绑定的设备也会补上。
+- `StartRemoteControlSession()` 在 `COMMIT` 前调用 `RecordVisitedContacts(host, guest)`：按两端各自的账号分别 upsert 对方的 `visited` 行并刷新 `last_connected_at`；`member` 行永不降级为 `visited`。
+- `RemoveDevice()` 通过 `devices` 上的 `AFTER DELETE` trigger 级联清掉 `account_contacts` 与 `device_login_tickets` 行。
+- 设备离线保留 180 天（复用 `CROSSDESK_OFFLINE_RETENTION_DAYS`），超期软删 `visited` 行（`CleanupAccountContacts` 只删 `relation='visited'` 且 `last_connected_at>0` 的超期行）。
 
 ### 2.2 协议
 
@@ -99,9 +101,12 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 
 | type | 方向 | 字段 |
 |------|------|------|
-| `update_contact` | C→S | `device_id`, `alias`(≤32), `group`(≤32), `request_id` |
-| `update_contact` | S→C | `status`, `device_id`, `request_id` |
-| `contacts_sync` | C→S | 请求全量刷新，回包 `account_contacts` |
+| `update_contact` | C→S | `device_id`, `alias`(≤32,缺省=不改,空串=清除), `group`(同上), `request_id` |
+| `update_contact` | S→C | `status`, `device_id`, `request_id`；失败 `reason="Unknown contact"` |
+| `contacts_sync` | C→S | 请求全量刷新，回包 `account_contacts`（同时补写调用者自己的 `member` 行） |
+| `list_devices` | C→S | 空；回包 `devices:[{device_id, alias, group, online, last_connected_at, key_bound, self}]` |
+| `revoke_device` | C→S | `device_id`, `request_id`；非本账号设备统一回 `reason="Unknown device"`（不泄露存在性） |
+| `change_account_password` | C→S | `old_password`, `new_password`(8..64，必须不同)；成功后回 `status` |
 
 编辑权限：只能改本账号内的条目；`alias/group` 长度限制 32 字符、禁控制字符。
 
@@ -115,7 +120,9 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 
 ### 3.1 触发口径
 
-设备登录（WSS `login`）与 Web 后台（`POST /api/admin/login`）**每次**都要求验证票据，除非命中 §3.5 的设备长期票据。
+设备登录（WSS `login` 与 `device_key` 路径）与 Web 后台（`POST /api/admin/login`）**每次**都要求验证票据，除非命中 §3.5 的设备长期票据。
+
+临时控制器注册（`C-` 前缀、无稳定设备身份）不参与闸门——没有可绑定的设备行，也就没有可签发的票据。
 
 ### 3.2 协议
 
@@ -136,9 +143,11 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
  "captcha_ticket_state":"missing"}   /* missing | expired | account_mismatch | device_key_changed */
 ```
 
-阶段二：客户端 `GET https://<host>:<port>/captcha/challenge` 拿 `{challenge_id, mode, image_width, image_height, master_image, tile_image, tile_width, tile_height, ttl}`（**不含答案，也不含 captchaKey**），用户拖动后 `POST /captcha/verify` 提交 `{challenge_id, offset_x}`，成功回 `{captcha_ticket, expires_in:300}`。再带 `captcha_ticket` 重发 `login`。
+阶段二：客户端 `GET https://<host>:<port>/api/captcha/challenge` 拿 `{challenge_id, master_image, tile_image, image_width, image_height, tile_width, tile_height, ttl_seconds, builder}`（**不含答案，也不含 captchaKey**），用户拖动后 `POST /api/captcha/verify` 提交 `{challenge_id, value}`（`value` 为水平偏移量，也可传 `captchaKey` 风格的多值串由 sidecar 判定），成功回 `{ticket, expires_in:300}`。再带 `captcha_ticket` 重发 `login`。
 
-- 票据一次性、5 分钟有效、绑定来源 IP（/24 段）与本次 TLS 连接；`captcha_ticket` 字段 ≤64 字符。
+- 票据一次性、5 分钟有效、绑定来源 IP 段（IPv4 /24、IPv6 /48）；`captcha_ticket` 字段 ≤64 字符（实际 43 字符 base64url）。
+- `verify` 无论成功失败都会消费掉该 `challenge_id`，同一个挑战不能重试。
+- 基础设施故障（sidecar 不可达、响应畸形）回 `503`/`captcha_unavailable`，**不计入用户失败次数**。
 - 验证失败计入 `DeviceAuthLimiter`，与密码失败共用窗口。
 - **旧客户端不受支持**：它们不认识 `CAPTCHA_REQUIRED`，会显示登录失败。部署时客户端必须同版本升级。
 - Web 后台：`POST /api/admin/login` 增加 `captcha_ticket` 必填字段，缺失回 `400 {"error":"captcha_required"}`；前端先调 `/api/captcha/challenge` + `/api/captcha/verify`（同一套路由，走同源）。
@@ -160,18 +169,23 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 
 ```
 客户端(Slint/Web) --HTTPS--> crossdesk-server(唯一公网入口)
-                                   |  反代 /captcha/*
+                                   |  反代 /api/captcha/*
                                    v
                         go-captcha-service:8080 (仅内部网络)
 ```
 
-- compose 新增服务 `captcha`：`image: wenlng/go-captcha-service:1.0.5`，与本服务同网络但**不映射宿主端口**（绝不暴露公网），挂载 `captcha/config.json`、`captcha/gocaptcha.json`、`captcha/resources/gocaptcha`。
+- compose 新增服务 `captcha`：`image: ${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`（国内可直接把变量换成 `docker.1ms.run/wenlng/go-captcha-service:1.0.5`），`network_mode: host` 但**不映射宿主端口给公网**（只监听回环，靠 server 反代），挂载 `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`；`slide-default` 用镜像内置资源，不必挂 `resources`。
+- 服务端配置项（全部走环境变量，**空地址表示禁用**，便于本地无 sidecar 时联调）：
+  - `CROSSDESK_CAPTCHA_ADDR`（默认 `127.0.0.1:8080`；空 = 关闭拼图闸门）
+  - `CROSSDESK_CAPTCHA_BUILDER`（默认 `slide-default`）
+  - `CROSSDESK_CAPTCHA_API_KEY`（可选，作为 `X-API-Key` 发给 sidecar 的 manage/public 接口）
+  - `CROSSDESK_CAPTCHA_TIMEOUT_MS`（100..30000，默认 3000）
+  - `CROSSDESK_CAPTCHA_CHALLENGE_TTL_SECONDS` / `CROSSDESK_CAPTCHA_TICKET_TTL_SECONDS`（30..3600，默认 300）
+  - `CROSSDESK_CAPTCHA_DISABLED`（仅 `1/true/on` 才真关；其它任何值保持启用，防误关）
 - C++ 侧新增两条 HTTP 路由（复用现有 TLS 端口与 `OnHttp` 白名单）：
-  - `GET /captcha/challenge` → 内部 `GET /api/v1/public/get-data?id=slide-default`，**白名单裁剪**后回给客户端：只透出 `masterImage`/`tileImage`/`imageWidth`/`imageHeight`/`tileWidth`/`tileHeight`，任何包含答案的字段（`tileX`/`tileY` 等）一律丢弃；`captchaKey` 留在服务端，与自生成的 `challenge_id` 建立内存映射。
-  - `POST /captcha/verify` → 内部 `POST /api/v1/public/check-data`，body `{id:"slide-default", captchaKey:<查表>, value:<offset_x>}`；`data == "ok"` 才算通过，通过后签发我们自己的 `captcha_ticket`（一次性、5 分钟、绑 IP 段与连接）。
-- `/api/v1/manage` 不对外，也不在 C++ 白名单里转发。
-- 内部调用用一个极简 HTTP/1.1 客户端（`src/captcha_service.cpp` 内实现，纯 socket，只支持 POST/GET + Content-Length），**不新增第三方依赖**。
-- 内部共享密钥 `CAPTCHA_INTERNAL_TOKEN`（可选）由 C++ 侧作为 `X-API-Key` 携带；public 接口仅靠网络隔离，compose 不映射端口即可。
+  - `GET /api/captcha/challenge`（也接受 POST）→ 内部 `GET /api/v1/public/get-data?id=slide-default`，**白名单裁剪**后回给客户端：只透出 `masterImage`/`tileImage`/`imageWidth`/`imageHeight`/`tileWidth`/`tileHeight`，任何包含答案的字段（`tileX`/`tileY` 等）一律丢弃；`captchaKey` 留在服务端，与自生成的 43 字符 `challenge_id` 建立内存映射。
+  - `POST /api/captcha/verify` → 内部 `POST /api/v1/public/check-data`，body `{id:"slide-default", captchaKey:<查表>, value:<偏移量>}`；`data == "ok"` 才算通过，通过后签发我们自己的 `captcha_ticket`（一次性、5 分钟、绑 IP 段）。
+  - 两条路由支持 `OPTIONS` 预检（`204` + CORS 头），失败回 `Cache-Control: no-store`。
 
 客户端：
 
@@ -179,6 +193,8 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 - Slint 桌面端：写一个拖动控件（背景图 + 拼图块 + 水平拖动 + 上报 x），UI 约 200 行，无图像处理逻辑。
 
 为什么不是纯 C++ 自研：服务端目前只有 openssl/sqlite/spdlog/websocketpp/json 五个依赖、单二进制部署；sidecar 把「图像生成 + 答案校验 + 缓存 + 过期」整体外包，C++ 侧只做反代与票据消费，干净度得以保留。代价是多一个容器与一条内部依赖。
+
+> 实现备注（2026-12-04）：`src/captcha_service.cpp` 是一个约 1000 行的自包含实现——极简 HTTP/1.1 客户端（POSIX socket + `poll`，只处理 `Content-Length` 与 `chunked` 结束），配一个只为读这几个字段而写的微型 JSON 读取器（`FindJsonField` 递归搜索），**没有引入任何新依赖**。`/api/v1/manage/*` 既不转发也不在路由白名单里。backend 可注入（`MakeHttpCaptchaBackend` / `MakeFakeCaptchaBackend`），单测因此完全不需要 sidecar。
 
 ### 3.4 限流
 
@@ -200,27 +216,32 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 
 3. 之后每次登录带 `captcha_ticket` 字段传这个设备票据即可跳过拼图；**每次登录成功自动续期到 90 天后**。
 4. 存储：`device_login_tickets(device_id TEXT PRIMARY KEY, account_username, token_hash, login_public_key, expires_at, created_at, last_used_at)`；一个设备只保留最新一张（upsert，旧票据作废）。
-5. 有效期 `CROSSDESK_DEVICE_TICKET_DAYS`，默认 90。
+5. 有效期 `CROSSDESK_DEVICE_TICKET_DAYS`，默认 90（取值 1..3650，非法回默认）。
+6. **未绑定账号的设备同样能拿到票据**：免拼图的凭据是「这台设备 + 它的登录公钥」，与账号无关；之后一旦绑定了账号，票据行里的 `account_username` 与新账号不一致，正是下表中「换账号」那一行，会要求重新拼图。
 
 必须重新拼图（票据失效）的四种情况：
 
 | 触发 | 处理 |
 |---|---|
-| 票据过期（90 天不登录） | 登录回 `captcha_required` |
-| 换账号登录 | 票据行 `account_username` 不匹配 → 作废并要求拼图 |
+| 票据过期（90 天不登录） | 登录回 `captcha_required`，状态 `expired` |
+| 换账号登录 | 票据行 `account_username` 不匹配 → 删除行并要求拼图，状态 `account_mismatch` |
 | 改密码后（其他设备） | §6.3 删除该账号所有其他设备的票据与免密绑定 |
-| 设备密钥变更（重装系统/删 identity.json/重新绑定） | `login_public_key` 不匹配 → 删除该设备票据并要求拼图 |
+| 设备密钥变更（重装系统/删 identity.json/重新绑定） | `login_public_key` 不匹配 → 删除该设备票据并要求拼图，状态 `device_key_changed` |
 
 撤销设备（§6.1）同时删除票据。
 
-### 3.6 票据校验顺序（设备登录）
+### 3.6 票据校验顺序（设备登录，已实现）
 
 1. `captcha_ticket` 为空 → `CAPTCHA_REQUIRED`（state=missing）。
-2. 按 `device_id` 查票据行，不存在 → `CAPTCHA_REQUIRED`（state=expired）。
-3. `account_username` 与该 `device_id` 当前账号不一致 → 删除票据，`CAPTCHA_REQUIRED`（state=account_mismatch）。
-4. `login_public_key` 与本次 challenge 绑定的公钥不一致 → 删除票据，`CAPTCHA_REQUIRED`（state=device_key_changed）。
-5. `expires_at` 已过 → 删除，`CAPTCHA_REQUIRED`（state=expired）。
-6. 全部通过 → 跳过拼图，登录成功后刷新 `expires_at`/`last_used_at`。
+2. 令牌形状不是 43 字符 url-safe base64 → 直接按无票据处理。
+3. 按 `device_id` 查票据行并做常数时间比对；不存在或**令牌不匹配** → 不删行，回 `CAPTCHA_REQUIRED`（state=expired，避免用错误令牌探测票据是否存在）。
+4. `account_username` 与该 `device_id` 当前账号不一致 → 删除票据，`CAPTCHA_REQUIRED`（state=account_mismatch）。
+5. `login_public_key` 与设备当前绑定的公钥不一致 → 删除票据，`CAPTCHA_REQUIRED`（state=device_key_changed）。
+6. `expires_at` 已过 → 删除，`CAPTCHA_REQUIRED`（state=expired）。
+7. 全部通过 → 跳过拼图，登录成功后 `expires_at=now+90d`、刷新 `last_used_at`（**不重发 token**）。
+8. 未通过设备票据时，再尝试把它当作一次性拼图票据消费（`ConsumeTicket`，绑定来源 IP 段）；成功则 `used_device_ticket=false`，登录成功后签发**全新的**设备票据。
+
+两种失败都走同一条失败记账：用 `DeviceAuthLimiter` 的 `DeviceLogin` 操作位记一次失败（与密码失败共用窗口），并写 `login_audit` 的 `captcha_fail`；成功写 `captcha_ok`。
 
 ---
 
@@ -333,28 +354,36 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 ## 7. 数据库迁移与兼容
 
 - 全部新表用 `CREATE TABLE IF NOT EXISTS`，新增列用现有 `EnsureTextColumn`/`EnsureIntegerColumn`。
-- `InitDB()` 末尾加一次性迁移块，沿用 `BEGIN IMMEDIATE`/`COMMIT` + 异常 `ROLLBACK` 模式。
-- 旧库升级：无 `account_contacts` 时从 `account_devices` + `remote_control_sessions` 回填，`first_seen_at` 用当前时间。
-- 管理后台只读实例（`ReadOnly` 模式）不执行 `InitDB()`，因此**不会**尝试建表；只需保证读新表时表可能不存在时不抛异常，返回空结果。
+- 新表/新 trigger 建在 accounts 块之后、`password_secret` 列迁移之前；索引统一加在 `InitDB()` 末尾的 indexes 循环里。
+- `devices` 上的 `AFTER DELETE` trigger 级联清 `account_contacts` 与 `device_login_tickets`。
+- 旧库升级：无 `account_contacts` 时不需要一次性回填脚本——`BindAccountDevice()` 会在下次绑定时补 `member` 行，`contacts_sync` 也会补调用者自己的 `member` 行；`visited` 从下一次连接开始自然积累。
+- 管理后台只读实例（`ReadOnly` 模式）不执行 `InitDB()`，因此**不会**尝试建表；读新表时表可能不存在，`ListAccountContacts`/`ListLoginAudit` 等读接口对缺表返回空结果而不抛异常。
 - 不做旧版本协议兼容（见 §0 决策 3）。
+
+### 7.1 本次顺带修复的数据层缺陷
+
+- `UnbindAccountDevice()` 与 `RemoveDevice()` 里的 `DELETE FROM account_devices WHERE device_id = ?` 原先走 `sqlite3_exec`，**占位符根本不会被绑定**，实际删除的是字面量 `?`——账号绑定在撤销设备后仍然残留。两处都改成了 prepared statement。
+- `BindAccountDevice()` 在同一条事务里补写 `member` 通讯录行，使「绑定即入通讯录」成为不变量。
+- 设备票据的 `login_public_key` 绑定在设备本身没有公钥时按空串比较；重装后清空公钥与从未绑定公钥在数据上不可区分，这是有意的：没有密钥就没有「密钥变更」。
 
 ---
 
 ## 8. 开发计划
 
-### Phase 1 — 服务端定型（必须）
+### Phase 1 — 服务端定型（已实现）
 
-1. `DeviceDBManager`：新增 `account_contacts`、`login_audit`、`device_login_tickets` 三张表 + 迁移；新增 CRUD（`UpsertContact`、`ListContacts`、`UpdateContactAlias`、`RecordLoginAudit`、`ListLoginAudit`、`UpsertDeviceLoginTicket`、`GetDeviceLoginTicket`、`TouchDeviceLoginTicket`、`DeleteDeviceLoginTicket`、`DeleteDeviceLoginTicketsForAccount`）。
-2. `SignalNegotiation`：
-   - `SameAccountControl` 无条件免密（§1）。
-   - `ApplyAccountGate` 下发 `account_contacts`。
+1. ✅ `DeviceDBManager`：`account_contacts`、`login_audit`、`device_login_tickets` 三张表 + `devices` 删除 trigger + 六个索引；CRUD 在 `src/device_db_manager/account_contacts.cpp`（`UpsertAccountContact`、`ListAccountContacts`、`UpdateAccountContact`、`CleanupAccountContacts`、`RecordLoginAudit`、`ListLoginAudit`、`CountLoginAudit`、`CleanupLoginAudit`、`IssueDeviceLoginTicket`、`GetDeviceLoginTicket`、`VerifyDeviceLoginTicket`、`TouchDeviceLoginTicket`、`DeleteDeviceLoginTicket`、`DeleteDeviceLoginTicketsForAccount`、`CleanupExpiredDeviceLoginTickets`）。
+2. ✅ `SignalNegotiation`：
+   - `SameAccountControl` 无条件免密（§1），`query_user_id_list` 与 `join_transmission` 两处都已去掉 `password.empty()` 前置条件。
+   - `ApplyAccountGate` 下发 `account_contacts`，并在成功时补写 `member` 行。
    - `update_contact` / `contacts_sync` / `list_devices` / `revoke_device` / `change_account_password` 五个消息处理。
-   - 登录接入验证码两阶段 + 设备票据校验/续期（§3.6）；`CAPTCHA_REQUIRED`。
-3. `CaptchaService`（`src/captcha_service.{h,cpp}`）：**不是图像生成器**，而是 sidecar 的客户端 + 票据签发器；封装 `get-data` / `check-data`（极简 HTTP/1.1 客户端，无新依赖），内存存待校验挑战与已签发票据（上限 16384，TTL 5 分钟）。
-4. `SignalServer`：`/captcha/challenge`、`/captcha/verify` 两条 HTTP 路由（反代 sidecar）；TLS 路径参数化。
-5. `compose.yaml`：新增 `captcha` 服务（`wenlng/go-captcha-service:1.0.5`，不映射宿主端口）+ `captcha/config.json`、`captcha/gocaptcha.json`（`slide-default` 用内置资源即可，可不挂 resources）。
-6. `AdminController`：锁定列表/解锁、登录审计查询、`/api/admin/login` 接入验证码。
-7. 单元测试：`account_contacts_test`、`device_login_ticket_test`、`login_audit_test`、`captcha_ticket_test`；扩展 `admin_auth_test`。
+   - 登录接入验证码两阶段 + 设备票据校验/续期（§3.6）；`DEVICE_KEY_REQUIRED` 的 `device_key` 路径同样过闸门（`src/device_login.cpp`）。
+3. ✅ `CaptchaService`（`src/captcha_service.{h,cpp}`）：sidecar 的客户端 + 票据签发器；极简 HTTP/1.1 客户端与微型 JSON 读取器，无新依赖；内存存待校验挑战与已签发票据（上限 16384，TTL 5 分钟）；backend 可注入以便单测。
+4. ✅ `SignalServer`：`/api/captcha/challenge`、`/api/captcha/verify` 两条 HTTP 路由（反代 sidecar）；TLS 路径参数化（`CROSSDESK_TLS_CERT_PATH`/`CROSSDESK_TLS_KEY_PATH`/`CROSSDESK_TLS_RELOAD_INTERVAL_MS`），`notAfter` 倒退保护，重载失败保留旧 context。
+5. ✅ `compose.yaml`：新增 `captcha` 服务（`${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`）+ `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`；server 与 `docker/start.sh` 全量证书参数化；coturn 复用同一组证书文件变量。
+6. ✅ `AdminController`：`/api/admin/login` 接入验证码（缺票回 400 `captcha_required`）；新增 `/api/admin/login-audit` 查询接口。
+   - 待补：`/api/admin/risk/locks` 锁定列表 + 清除接口与后台面板（§4）**尚未实现**。
+7. ✅ 单元测试：新增 `tests/account_contacts_test.cpp`（存储层）、`tests/captcha_service_test.cpp`（票据与地址桶）、`tests/account_security_test.cpp`（端到端：闸门、票据、通讯录、设备管理、改密）；全量 11 个测试 target 通过。
 
 ### Phase 2 — 部署
 
@@ -401,9 +430,14 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 | R5 | ReadOnly DB 实例读缺失表 | 只读实例不建表，读取缺失表返回空结果 |
 | R6 | Lucky 写文件非原子导致读到半截证书 | 保持"重载失败保留旧 context"；加 `notAfter` 倒退检测；建议 Lucky 侧写临时文件后 rename |
 | R7 | 服务端与 coturn 共用证书路径，改配置易漏 | 两个 env 变量统一引用，compose 里 coturn 直接复用 |
+| R8 | 国内环境拉不到 `docker.io` 镜像 | `CROSSDESK_CAPTCHA_IMAGE` 可覆盖为 `docker.1ms.run/...` 镜像前缀；sidecar 不得外网可达 |
+| R9 | 服务端与 sidecar 版本耦合（答案格式可能变） | 镜像固定 `1.0.5`；`check-data` 只认 `data == "ok"`，其它一律按未通过；sidecar 不可达时失败关闭（登录被拒）而不是放行 |
 
 ---
 
 ## 11. 待确认
 
 1. 通讯录里的「refused/被拒绝」类记录是否要保留（现在设计只有 member/visited 两类）？
+2. 管理后台「锁定状态」面板（§4）尚未实现——`/api/admin/risk/locks` 与清除接口留待 Phase 1.5 或 Phase 2。
+3. `change_account_password` 的新密码强度目前只校验长度 8..64 且新旧不同，是否要强制大小写+数字（设备永久密码 `ValidPermanentPassword` 已有更严的规则）？
+4. `ApplyAccountGate` 里还有两条调试用 `LOG_INFO`（"Account gate input" / "Account gate shape"）待清理。
