@@ -278,9 +278,9 @@ tbody tr:last-child > td { border-bottom: 0; }
 .captcha-heading > span { font-size: 12px; font-weight: 500; color: var(--muted); }
 .captcha-refresh { width: auto; min-height: 28px; margin: 0; padding: 3px 8px; font-size: 12px; background: transparent; border-color: var(--border); color: var(--muted); }
 .captcha-refresh:hover:not(:disabled) { background: #f1f5f9; color: #202d3d; }
-.captcha-stage { position: relative; width: 300px; height: 220px; max-width: 100%; align-self: center; box-sizing: content-box; border: 1px solid var(--border); border-radius: 8px; background: #eef2f7; touch-action: none; user-select: none; }
+.captcha-stage { position: relative; width: 300px; height: 220px; max-width: 100%; align-self: center; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: #f8fafc; touch-action: none; user-select: none; }
 .captcha-master { display: block; width: 100%; height: 100%; border-radius: 7px; pointer-events: none; }
-.captcha-piece { position: absolute; left: 0; top: 50%; display: block; cursor: grab; border-radius: 4px; box-shadow: 0 2px 6px #2135474d; touch-action: none; transform: translateY(-50%); }
+.captcha-piece { position: absolute; left: 0; top: 0; display: block; cursor: grab; border-radius: 4px; box-shadow: 0 2px 6px #2135474d; touch-action: none; }
 .captcha-piece.dragging { cursor: grabbing; }
 .captcha-piece.checking { opacity: 0.6; }
 .captcha-piece:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }

@@ -423,7 +423,6 @@
     let captchaDragStartX = 0;
     let captchaDragOriginX = 0;
     let captchaTileX = 0;
-    let captchaMinX = 0;
 
     function captchaReset() {
       ++captchaSerial;
@@ -438,23 +437,18 @@
       setMessage('captcha-hint', 'Drag the piece into the gap.');
     }
 
-    // The piece is parked on a shelf to the LEFT of the master image, level with
-    // the gap, and is dragged rightwards into it. Drawing it inside the master
-    // would let the start position overlap the gap -- the sidecar puts the gap
-    // anywhere from x≈37 rightwards while the piece is 60-70px wide -- and the
-    // library exposes no option for the start position. The shelf keeps the
-    // familiar "drag the piece into the hole" gesture and never hides the gap.
+    // The piece is drawn on the master image, at the spot the sidecar reports.
+    // That keeps the piece and the gap in one coordinate system, so dragging
+    // straight onto the gap is what the server compares against.
     function captchaPlaceTile(x) {
       const challenge = captchaChallenge;
       if (!challenge) return;
       const limit = Math.max(0, challenge.image_width - challenge.tile_width);
-      captchaTileX = Math.min(Math.max(Math.round(x), captchaMinX), limit);
-      // The master starts one piece-width into the stage, so shifting by that
-      // much puts a negative coordinate on the shelf instead of over the image.
-      captchaTile.style.left = `${captchaTileX - captchaMinX}px`;
+      captchaTileX = Math.min(Math.max(Math.round(x), 0), limit);
+      captchaTile.style.left = `${captchaTileX}px`;
       captchaTile.style.top = `${challenge.display_y}px`;
       captchaTile.setAttribute('aria-valuenow', String(captchaTileX));
-      captchaTile.setAttribute('aria-valuemin', String(captchaMinX));
+      captchaTile.setAttribute('aria-valuemin', '0');
       captchaTile.setAttribute('aria-valuemax', String(limit));
     }
 
@@ -495,19 +489,15 @@
         return;
       }
       captchaChallenge = challenge;
-      // The shelf reserves room for the widest piece to the left of the master,
-      // so the piece starts fully visible and the master keeps its own width.
-      captchaMinX = -challenge.tile_width;
-      captchaStage.style.width = `${challenge.image_width - captchaMinX}px`;
+      captchaStage.style.width = `${challenge.image_width}px`;
       captchaStage.style.height = `${challenge.image_height}px`;
-      captchaStage.style.paddingLeft = `${-captchaMinX}px`;
       captchaMaster.width = challenge.image_width;
       captchaMaster.height = challenge.image_height;
       captchaMaster.src = `data:image/jpeg;base64,${challenge.master_image}`;
       captchaTile.width = challenge.tile_width;
       captchaTile.height = challenge.tile_height;
       captchaTile.src = `data:image/png;base64,${challenge.tile_image}`;
-      captchaPlaceTile(captchaMinX);
+      captchaPlaceTile(challenge.display_x);
       captchaPanel.classList.remove('hidden');
       setMessage('captcha-hint', 'Drag the piece into the gap.');
     }
