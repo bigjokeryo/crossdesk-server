@@ -1162,6 +1162,9 @@ AdminHttpResponse AdminController::HtmlResponse(
   response.headers.push_back({"Cache-Control", "no-store"});
   response.headers.push_back({"Content-Security-Policy",
       "default-src 'self'; script-src 'self'; style-src 'self'; "
+      // The login puzzle draws its images from base64 payloads, so data: is
+      // required for images only; scripts and styles stay restricted.
+      "img-src 'self' data:; "
       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
   response.headers.push_back({"Referrer-Policy", "no-referrer"});
   response.body = body;

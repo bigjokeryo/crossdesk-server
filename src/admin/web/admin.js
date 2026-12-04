@@ -406,7 +406,183 @@
       durationTimer = null;
       setMessage('login-error', message || '', values);
       updateDocumentTitle();
+      // The previous ticket is spent; a fresh puzzle is required for the next
+      // attempt whenever the gate is enabled.
+      captchaReset();
+      void captchaLoad();
     }
+
+    const captchaPanel = document.getElementById('login-captcha');
+    const captchaMaster = document.getElementById('captcha-master');
+    const captchaTile = document.getElementById('captcha-tile');
+    const captchaStage = document.getElementById('captcha-stage');
+    let captchaChallenge = null;
+    let captchaTicket = '';
+    let captchaSerial = 0;
+    let captchaBusy = false;
+    let captchaDragging = false;
+    let captchaDragStartX = 0;
+    let captchaDragOriginX = 0;
+    let captchaTileX = 0;
+
+    function captchaReset() {
+      ++captchaSerial;
+      captchaChallenge = null;
+      captchaTicket = '';
+      captchaBusy = false;
+      captchaDragging = false;
+      captchaPanel.classList.add('hidden');
+      captchaMaster.removeAttribute('src');
+      captchaTile.removeAttribute('src');
+      setMessage('captcha-error', '');
+      setMessage('captcha-hint', 'Drag the piece into the gap.');
+    }
+
+    function captchaPlaceTile(x) {
+      const challenge = captchaChallenge;
+      if (!challenge) return;
+      const limit = Math.max(0, challenge.image_width - challenge.tile_width);
+      captchaTileX = Math.min(Math.max(Math.round(x), 0), limit);
+      captchaTile.style.left = `${captchaTileX}px`;
+      captchaTile.style.top = `${challenge.display_y}px`;
+      captchaTile.setAttribute('aria-valuenow', String(captchaTileX));
+      captchaTile.setAttribute('aria-valuemax', String(limit));
+    }
+
+    async function captchaLoad() {
+      const serial = ++captchaSerial;
+      captchaChallenge = null;
+      captchaTicket = '';
+      captchaPanel.classList.add('hidden');
+      setMessage('captcha-error', '');
+      let response;
+      try {
+        response = await fetch('/api/captcha/challenge', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(12000)
+        });
+      } catch (_) {
+        return;
+      }
+      if (serial !== captchaSerial) return;
+      if (response.status === 503) {
+        // The server runs without a captcha service; nothing to solve.
+        captchaPanel.classList.add('hidden');
+        return;
+      }
+      if (!response.ok) {
+        captchaPanel.classList.remove('hidden');
+        setMessage('captcha-hint', '');
+        setMessage('captcha-error', 'Verification service unavailable.');
+        return;
+      }
+      const challenge = await response.json().catch(() => null);
+      if (serial !== captchaSerial) return;
+      if (!challenge || !challenge.challenge_id || !challenge.master_image) {
+        captchaPanel.classList.remove('hidden');
+        setMessage('captcha-hint', '');
+        setMessage('captcha-error', 'Verification service unavailable.');
+        return;
+      }
+      captchaChallenge = challenge;
+      captchaStage.style.width = `${challenge.image_width}px`;
+      captchaStage.style.height = `${challenge.image_height}px`;
+      captchaMaster.width = challenge.image_width;
+      captchaMaster.height = challenge.image_height;
+      captchaMaster.src = `data:image/jpeg;base64,${challenge.master_image}`;
+      captchaTile.width = challenge.tile_width;
+      captchaTile.height = challenge.tile_height;
+      captchaTile.src = `data:image/png;base64,${challenge.tile_image}`;
+      captchaPlaceTile(challenge.display_x);
+      captchaPanel.classList.remove('hidden');
+      setMessage('captcha-hint', 'Drag the piece into the gap.');
+    }
+
+    async function captchaVerify() {
+      const challenge = captchaChallenge;
+      if (!challenge || captchaBusy) return;
+      captchaBusy = true;
+      captchaTile.classList.add('checking');
+      setMessage('captcha-error', '');
+      setMessage('captcha-hint', 'Checking…');
+      try {
+        const response = await fetch('/api/captcha/verify', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(12000),
+          // The server compares against the piece's real position, not the
+          // spot it is displayed at.
+          body: JSON.stringify({
+            challenge_id: challenge.challenge_id,
+            value: `${captchaTileX},${challenge.display_y}`
+          })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (response.ok && result.ticket) {
+          captchaTicket = result.ticket;
+          captchaChallenge = null;
+          setMessage('captcha-hint', 'Verified.');
+          captchaPanel.classList.add('hidden');
+          // A ticket is only good for one login attempt, so submit right away.
+          document.getElementById('login-form').requestSubmit();
+          return;
+        }
+        setMessage('captcha-hint', '');
+        setMessage('captcha-error', response.status === 503
+          ? 'Verification service unavailable.'
+          : 'The piece did not line up. Try again.');
+      } catch (_) {
+        setMessage('captcha-hint', '');
+        setMessage('captcha-error', 'Verification service unavailable.');
+      } finally {
+        captchaBusy = false;
+        captchaTile.classList.remove('checking');
+      }
+      // Every answer consumes the challenge, so a retry needs a fresh one.
+      if (!captchaTicket) await captchaLoad();
+    }
+
+    captchaTile.addEventListener('pointerdown', event => {
+      if (!captchaChallenge || captchaBusy) return;
+      event.preventDefault();
+      captchaDragging = true;
+      captchaDragStartX = event.clientX;
+      captchaDragOriginX = captchaTileX;
+      captchaTile.setPointerCapture(event.pointerId);
+      captchaTile.classList.add('dragging');
+    });
+    captchaTile.addEventListener('pointermove', event => {
+      if (!captchaDragging) return;
+      event.preventDefault();
+      captchaPlaceTile(captchaDragOriginX + event.clientX - captchaDragStartX);
+    });
+    const endCaptchaDrag = event => {
+      if (!captchaDragging) return;
+      captchaDragging = false;
+      captchaTile.classList.remove('dragging');
+      if (captchaTile.hasPointerCapture(event.pointerId)) captchaTile.releasePointerCapture(event.pointerId);
+      void captchaVerify();
+    };
+    captchaTile.addEventListener('pointerup', endCaptchaDrag);
+    captchaTile.addEventListener('pointercancel', endCaptchaDrag);
+    captchaTile.addEventListener('keydown', event => {
+      if (!captchaChallenge || captchaBusy) return;
+      const step = event.shiftKey ? 10 : 1;
+      if (event.key === 'ArrowLeft') captchaPlaceTile(captchaTileX - step);
+      else if (event.key === 'ArrowRight') captchaPlaceTile(captchaTileX + step);
+      else if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        void captchaVerify();
+        return;
+      } else return;
+      event.preventDefault();
+    });
+    document.getElementById('captcha-refresh').addEventListener('click', () => {
+      if (!captchaBusy) void captchaLoad();
+    });
 
     async function login(event) {
       event.preventDefault();
@@ -415,10 +591,12 @@
       button.disabled = true;
       setMessage('login-submit', 'Signing in…');
       setMessage('login-error', '');
-      const body = JSON.stringify({
+      const payload = {
         username: document.getElementById('username').value,
         password: document.getElementById('password').value
-      });
+      };
+      if (captchaTicket) payload.captcha_ticket = captchaTicket;
+      const body = JSON.stringify(payload);
       try {
         const response = await fetch('/api/admin/login', {
           method: 'POST',
@@ -432,6 +610,15 @@
           const retryAfter = Number(response.headers.get('Retry-After'));
           const seconds = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : 900;
           showLogin('Too many login attempts. Try again in {seconds} seconds.', {seconds});
+        }
+        else if (response.status === 400) {
+          const result = await response.json().catch(() => ({}));
+          if (result.error === 'captcha_required') {
+            // The ticket is spent whether or not the password was right.
+            captchaTicket = '';
+            setMessage('login-error', 'Solve the verification puzzle to continue.');
+            await captchaLoad();
+          } else showLogin('Invalid username or password');
         }
         else showLogin(response.status === 401 ? 'Invalid username or password' : 'Connection error');
       } catch (_) {
@@ -1247,7 +1434,16 @@
       'The security token is invalid. Sign in again.': '安全令牌失效，请重新登录。',
       'Too many related records for this tool. Arrange supervised offline processing.': '关联记录过多，超出此工具处理范围，请安排受控的离线处理。',
       'Invalid device ID or request reference.': '设备 ID 或请求编号格式无效。',
-      'The operation failed. Query again to verify the current state before retrying.': '操作失败，请重新查询当前状态后再试。'
+      'The operation failed. Query again to verify the current state before retrying.': '操作失败，请重新查询当前状态后再试。',
+      'Slide verification': '滑动验证',
+      'New puzzle': '换一张',
+      'Puzzle piece': '拼图滑块',
+      'Drag the piece into the gap.': '拖动拼图块到缺口处。',
+      'Checking…': '正在校验…',
+      'Verified.': '校验通过。',
+      'Verification service unavailable.': '验证服务暂不可用。',
+      'The piece did not line up. Try again.': '拼图位置不正确，请重试。',
+      'Solve the verification puzzle to continue.': '请先完成滑动验证。'
     });
 
     let dataPreview = null;
