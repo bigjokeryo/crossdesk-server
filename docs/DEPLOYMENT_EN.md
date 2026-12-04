@@ -311,6 +311,13 @@ Direct binary execution requires the certificate, database, and log paths define
 
 The binary does accept three path overrides for side-by-side deployments and tests: `CROSSDESK_CERTS_DIR` (certificate directory) and `CROSSDESK_DB_PATH` (the SQLite file; its `-wal`/`-shm` companions and the account-password key follow it). Unset or empty keeps the defaults above, so Compose deployments need neither.
 
-### CI test image
+### CI-built images
 
-Successful default-branch builds publish the multi-architecture `crossdesk/crossdesk-server:test` tag, which changes with subsequent builds. Test deployments can set `CROSSDESK_IMAGE=crossdesk/crossdesk-server:test` in `.env` and use the pull/start commands above. Use fixed release tags for production. See the [CI workflow](../.github/workflows/build.yml) for artifacts and image publishing.
+Every successful build of the `cli` branch publishes `linux/amd64` images to GHCR:
+
+- `ghcr.io/bigjokeryo/crossdesk-server:latest` — deployment default
+- `ghcr.io/bigjokeryo/crossdesk-server:test` — follows the tip of `cli`
+- `ghcr.io/bigjokeryo/crossdesk-server:sha-<7-char commit>` — immutable build for rollback
+- `ghcr.io/bigjokeryo/crossdesk-server:<tag>` when a `v*` tag is pushed
+
+The package is public, so `docker compose pull` works anonymously. Set `CROSSDESK_IMAGE=ghcr.io/bigjokeryo/crossdesk-server:latest` in `.env` and follow the pull/start commands above; pin a `sha-*` or release tag for production. See the [image workflow](../.github/workflows/docker-ghcr.yml).

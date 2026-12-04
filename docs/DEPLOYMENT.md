@@ -309,6 +309,13 @@ sudo docker compose up -d --no-build
 
 二进制另外接受两个路径覆盖变量，便于并排部署与测试：`CROSSDESK_CERTS_DIR`（证书目录）与 `CROSSDESK_DB_PATH`（SQLite 文件，其 `-wal`/`-shm` 伴生文件与账号密码密钥会自动跟随）。留空或未设置时沿用上面的默认值，Compose 部署不需要设置它们。
 
-### CI 测试镜像
+### CI 构建的镜像
 
-默认分支成功构建后发布多架构 `crossdesk/crossdesk-server:test`，该 tag 随后续构建变化。测试环境可在 `.env` 中设置 `CROSSDESK_IMAGE=crossdesk/crossdesk-server:test`，再执行部署章节的拉取与启动命令。正式部署使用固定发布 tag。发布产物与镜像流程见 [CI 工作流](../.github/workflows/build.yml)。
+`cli` 分支每次成功构建后会把 `linux/amd64` 镜像推送到 GHCR：
+
+- `ghcr.io/bigjokeryo/crossdesk-server:latest` —— 部署默认
+- `ghcr.io/bigjokeryo/crossdesk-server:test` —— 跟随 `cli` 最新提交
+- `ghcr.io/bigjokeryo/crossdesk-server:sha-<7 位提交>` —— 固定构建，回滚用
+- 推送 `v*` 标签时另有 `ghcr.io/bigjokeryo/crossdesk-server:<tag>`
+
+包是公开的，`docker compose pull` 匿名即可拉取。测试环境在 `.env` 里设置 `CROSSDESK_IMAGE=ghcr.io/bigjokeryo/crossdesk-server:latest`，再执行部署章节的拉取与启动命令；正式部署请固定 `sha-*` 或版本 tag。流程见 [镜像工作流](../.github/workflows/docker-ghcr.yml)。
