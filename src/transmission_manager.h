@@ -54,6 +54,9 @@ class TransmissionManager {
 
   bool BindHostToTransmission(const std::string& host_id,
                               const std::string& transmission_id);
+  // Drops a host binding left behind by a login that failed authentication, so
+  // joiners are not routed to a connection that can never answer.
+  bool UnbindHostFromTransmission(const std::string& host_id);
   bool BindGuestToTransmission(const std::string& guest_id,
                                const std::string& transmission_id);
   bool BindGuestToTransmission(const std::string& guest_id,

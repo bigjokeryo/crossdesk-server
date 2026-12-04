@@ -236,6 +236,17 @@ bool TransmissionManager::BindHostToTransmission(
   return false;
 }
 
+bool TransmissionManager::UnbindHostFromTransmission(const std::string& host_id) {
+  std::lock_guard<std::recursive_mutex> lock(ws_hdl_alive_checker_mutex_);
+  const auto host_it = transmission_host_id_list_.find(host_id);
+  if (host_it == transmission_host_id_list_.end()) return false;
+  const auto transmission_id = host_it->second;
+  rooms_by_host_.erase({host_id, transmission_id});
+  transmission_host_id_list_.erase(host_it);
+  LOG_INFO("Unbind host [{}] from transmission [{}]", host_id, transmission_id);
+  return true;
+}
+
 bool TransmissionManager::BindGuestToTransmission(
     const std::string& guest_id, const std::string& transmission_id) {
   StateLock lock(*this);

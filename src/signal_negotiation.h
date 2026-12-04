@@ -186,6 +186,11 @@ class SignalNegotiation {
   void MarkAccountVerified(websocketpp::connection_hdl hdl);
   void ApplyAccountGate(websocketpp::connection_hdl hdl, const json& request,
                         const std::string& device_id, json& message);
+  // Bind the transmission->host routing entry, but only for a login that passed
+  // the account gate. A rejected gate must leave no host binding behind,
+  // otherwise joiners are routed to a connection whose signals are all dropped.
+  void BindHostIfAccountVerified(websocketpp::connection_hdl hdl,
+                                 const std::string& host_id);
   std::map<websocketpp::connection_hdl, bool,
            std::owner_less<websocketpp::connection_hdl>> account_verified_;
   mutable int account_cache_count_ = -1;

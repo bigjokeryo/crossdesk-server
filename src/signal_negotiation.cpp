@@ -588,8 +588,10 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
       send_msg_(hdl, failure);
       return false;
     }
-    if (!IsTemporaryControllerId(ret_host_id))
-      transmission_manager_->BindHostToTransmission(ret_host_id, ret_host_id);
+    // The routing entry is created only after the account gate below: an
+    // unverified device keeps a live websocket, but every signal it sends is
+    // dropped server-side, so a binding created here could only answer joins
+    // with silence. BindHostIfAccountVerified() decides after the gate.
 
     bool update_success = ret_host_id != "" && update_password;
     bool login_success =
@@ -645,6 +647,8 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
     AddLoginCapabilities(hdl, j, message);
     AddLoginIceConfig(message, j, ret_host_id);
     ApplyAccountGate(hdl, j, ret_host_id, message);
+    if (!IsTemporaryControllerId(ret_host_id))
+      BindHostIfAccountVerified(hdl, ret_host_id);
     send_msg_(hdl, message);
   } else {
     const auto device_id = host_id.substr(2);
@@ -660,7 +664,6 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
       send_msg_(hdl, failure);
       return false;
     }
-    transmission_manager_->BindHostToTransmission(host_id, host_id);
     LOG_INFO("Receive login request with id [{}]", host_id);
 
     json message = {
@@ -669,6 +672,7 @@ bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
     AddLoginCapabilities(hdl, j, message);
     AddLoginIceConfig(message, j, host_id);
     ApplyAccountGate(hdl, j, device_id, message);
+    BindHostIfAccountVerified(hdl, host_id);
     send_msg_(hdl, message);
   }
 
@@ -767,6 +771,19 @@ void SignalNegotiation::ApplyAccountGate(websocketpp::connection_hdl hdl,
   MarkAccountVerified(hdl);
   message["account_devices"] =
       device_db_manager_->GetAccountDevices(username);
+}
+
+void SignalNegotiation::BindHostIfAccountVerified(
+    websocketpp::connection_hdl hdl, const std::string& host_id) {
+  if (host_id.empty() || IsTemporaryControllerId(host_id)) return;
+  if (AccountsEnabled() && !IsAccountVerified(hdl)) {
+    // The device stays connected so it can surface the gate failure, but every
+    // signal it sends is dropped. Leaving a routing entry behind would make a
+    // joiner wait for an answer that can never come.
+    transmission_manager_->UnbindHostFromTransmission(host_id);
+    return;
+  }
+  transmission_manager_->BindHostToTransmission(host_id, host_id);
 }
 
 bool SignalNegotiation::SameAccountControl(
