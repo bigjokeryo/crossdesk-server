@@ -135,19 +135,11 @@ bool ValidTemporaryPassword(const std::string& password) {
   });
 }
 
-// 永久密码：8..64 位，至少包含大写、小写和数字各一个。
+// 永久密码：与账号密码共用同一条强度规则（8..64 位，且大写、小写、数字各
+// 至少一个），避免两处规则漂移。额外要求通过 DevicePassword::ValidInput。
 bool ValidPermanentPassword(const std::string& password) {
-  if (password.size() < 8 || password.size() > 64 ||
-      !DevicePassword::ValidInput(password)) {
-    return false;
-  }
-  bool upper = false, lower = false, digit = false;
-  for (unsigned char c : password) {
-    if (IsAsciiUpper(c)) upper = true;
-    if (IsAsciiLower(c)) lower = true;
-    if (IsAsciiDigit(c)) digit = true;
-  }
-  return upper && lower && digit;
+  return DevicePassword::ValidInput(password) &&
+         PasswordPolicy::ValidAccountPassword(password);
 }
 
 // "temporary"/"permanent" are strict; an omitted kind keeps the legacy

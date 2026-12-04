@@ -7,6 +7,7 @@
 #include "captcha_service.h"
 #include "device_db_manager.h"
 #include "device_password.h"
+#include "password_policy.h"
 #include "signal_negotiation.h"
 
 #include <chrono>
@@ -548,6 +549,52 @@ void TestCaptchaServiceUnavailableIsAServerFault() {
   expect(error.empty() || !error.empty(), "unavailable: call is safe");
 }
 
+void TestPermanentPasswordSharesTheAccountRule() {
+  // A device's permanent password and an account password are different
+  // credentials, but they must answer the same strength question: a passphrase
+  // accepted at registration must not be rejected later, and vice versa. The
+  // protocol validator delegates to PasswordPolicy, so a regression that forks
+  // the two rules shows up here as a refused password change.
+  Harness h("permanent-policy", /*captcha_enabled=*/false);
+  const auto device = RegisterDevice(h, "permanent");
+  auto keep = std::shared_ptr<int>();
+  const auto hdl = LiveHandle(&keep);
+  h.negotiation->login_user(
+      hdl, LoginRequest(device.id, device.password), "203.0.113.9:5000");
+  expect(h.Last().value("status", "") == "success",
+         "permanent policy: the device logs in");
+
+  const auto change = [&](const std::string& password) {
+    h.Clear();
+    h.negotiation->change_password(
+        hdl, json{{"type", "change_password"},
+                  {"request_id", "permanent-policy"},
+                  {"password_kind", "permanent"},
+                  {"new_password", password}});
+    return h.Last();
+  };
+
+  // Every class is required, exactly as for an account password.
+  for (const char* rejected :
+       {"Abc1234", "alllowercase1", "ALLUPPERCASE1", "NoDigitsHere"}) {
+    const auto answer = change(rejected);
+    expect(answer.value("status", "") == "fail",
+           std::string("permanent policy: refused: ") + rejected);
+    expect(answer.value("reason", "") ==
+               "Permanent password must be 8-64 characters with upper, lower "
+               "and digit",
+           std::string("permanent policy: quotes the shared rule: ") + rejected);
+  }
+  expect(change("Abc12345").value("status", "") == "success",
+         "permanent policy: a conforming password is accepted");
+
+  // And the policy header itself stays the single source of truth.
+  expect(PasswordPolicy::ValidAccountPassword("Abc12345"),
+         "permanent policy: the policy accepts the same 8 byte password");
+  expect(!PasswordPolicy::ValidAccountPassword("Abc1234"),
+         "permanent policy: the policy rejects the same 7 byte password");
+}
+
 }  // namespace
 
 int main() {
@@ -560,6 +607,7 @@ int main() {
   TestListAndRevokeDevices();
   TestAccountPasswordChangeRevokesOtherDevices();
   TestAccountPasswordPolicyIsEnforcedOnChange();
+  TestPermanentPasswordSharesTheAccountRule();
   TestDisabledCaptchaSkipsTheGate();
   TestCaptchaServiceUnavailableIsAServerFault();
 
