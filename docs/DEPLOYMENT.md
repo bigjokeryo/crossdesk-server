@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md) · [English](DEPLOYMENT_EN.md)
 
-[部署服务](#运行服务) · [ICE 节点](#ice) · [证书与客户端](#clients) · [状态接口](#stats) · [源码构建](#build)
+[部署服务](#运行服务) · [ICE 节点](#ice) · [证书与客户端](#clients) · [账号与拼图](#account) · [状态接口](#stats) · [源码构建](#build)
 
 ## 运行服务
 
@@ -34,6 +34,13 @@ Release 附件中的 `env.example` 已固定对应镜像 tag。源码仓库中�
 | `COTURN_STATELESS_NONCE_SECRET` | 独立的 nonce 密钥，生成后持久保存 |
 | `CROSSDESK_DATA_DIR` | 数据与证书的宿主机目录，默认 `/var/lib/crossdesk` |
 | `CROSSDESK_LOG_DIR` | 业务日志的宿主机目录，默认 `/var/log/crossdesk` |
+| `CROSSDESK_TLS_CERT_PATH` / `CROSSDESK_TLS_KEY_PATH` | 服务端实际使用的证书链与私钥的**绝对路径**，可指向 ACME 客户端写的任意文件名；留空沿用 `certs/api.crossdesk.cn_*` |
+| `LUCKY_CERT_DIR` | ACME（Lucky）写证书的宿主机目录，容器内只读挂载；留空用 `${CROSSDESK_DATA_DIR}/certs` |
+| `CROSSDESK_TLS_CERT_FILE` / `CROSSDESK_TLS_KEY_FILE` | 仅 Coturn 用：上面两个路径的文件名部分（它挂的是目录不是文件） |
+| `CROSSDESK_CAPTCHA_ADDR` | 拼图 sidecar 的 `host:port`，默认 `127.0.0.1:8080`；**留空即关闭拼图闸门** |
+| `CROSSDESK_DEVICE_TICKET_DAYS` | 设备免拼图票据有效期，默认 `90`（`1`–`3650`），每次登录续期 |
+
+使用 Lucky 等 ACME 客户端时，把 `LUCKY_CERT_DIR` 指向它输出证书的目录，并把 `CROSSDESK_TLS_CERT_PATH` / `CROSSDESK_TLS_KEY_PATH` 指到该目录下的证书链与私钥文件（容器内路径，例如 `/var/lib/crossdesk/certs/example.com.crt`）。服务端按 `CROSSDESK_TLS_RELOAD_INTERVAL_MS`（默认 60000）轮询文件，续期后自动热加载，**不需要重启容器**；新证书的 `notAfter` 若早于当前已加载的证书会被拒绝并告警，重载失败保留旧证书。
 
 分别运行两次下面的命令，将两个不同的输出填入上述两个密钥字段：
 
@@ -65,7 +72,9 @@ sudo docker compose up -d --no-build
 sudo docker compose ps
 ```
 
-`crossdesk_server` 会首次生成证书并创建数据库；`crossdesk_coturn` 等待证书文件就绪后启动。Compose 的健康检查只确认密钥和证书文件存在，还需通过下文的状态接口及实际客户端连接验证服务。
+`crossdesk_server` 会首次生成证书并创建数据库；`crossdesk_coturn` 等待证书文件就绪后启动。`crossdesk_captcha`（拼图 sidecar）以 `network_mode: host` 只监听回环，**不要为它开放任何端口，也不要把 `CROSSDESK_CAPTCHA_ADDR` 指向公网地址**——它的 `/api/v1/manage/*` 没有任何鉴权层可依赖。Compose 的健康检查只确认密钥和证书文件存在，还需通过下文的状态接口及实际客户端连接验证服务。
+
+> 国内网络拉取 `docker.io` 常超时。此时把 `.env` 的 `CROSSDESK_CAPTCHA_IMAGE` 改成镜像站前缀即可，例如 `docker.1ms.run/wenlng/go-captcha-service:1.0.5`；镜像 tag 必须保持 `1.0.5`，服务端只认 `check-data` 的 `data == "ok"`。
 
 本文连接示例均使用 Compose 默认端口 **9099**；如果修改了端口，后续 URL 和客户端配置也要一起修改。直接运行二进制且不传端口参数时，程序默认使用 **9090**。
 
@@ -97,9 +106,31 @@ CROSSDESK_ICE_SERVERS='[{"urls":["stun:203.0.113.10:3478"]},{"urls":["turn:203.0
 
 ## 证书与客户端连接
 
+### 使用 Lucky 等 ACME 客户端的证书
+
+生产部署推荐让 Lucky（或任意 ACME 客户端）签发受信任的域名证书，再把目录只读挂进容器：
+
+1. 在 Lucky 里配置该域名（含正确 SAN）的 ACME 证书，输出目录记作宿主机路径 `/path/to/lucky/certs`。
+2. 在 `.env` 里设置：
+
+   ```dotenv
+   LUCKY_CERT_DIR=/path/to/lucky/certs
+   CROSSDESK_TLS_CERT_PATH=/var/lib/crossdesk/certs/example.com_bundle.crt
+   CROSSDESK_TLS_KEY_PATH=/var/lib/crossdesk/certs/example.com.key
+   CROSSDESK_TLS_CERT_FILE=example.com_bundle.crt
+   CROSSDESK_TLS_KEY_FILE=example.com.key
+   ```
+
+   路径前缀 `/var/lib/crossdesk/certs` 是容器内的固定挂载点，文件名随便起；后两个变量给 Coturn 用，必须与路径的最后一段一致。
+3. `docker compose up -d --no-build` 后查看日志中的 `TLS material: cert=..., key=..., reload_interval_ms=...` 与 `TLS context loaded and published`。
+4. 证书续期后**不需要重启**：服务端在 60 秒内（可调）发现文件变化并热加载，`docker compose logs -f crossdesk-server` 能看到新的重载记录，已建立的连接不会被断开。
+5. 如果日志出现 `TLS certificate expires earlier than the loaded one; refusing to publish a stale renewal`，说明 ACME 客户端写出了半截或回滚的证书，检查它的原子写（写临时文件后 rename）后再重试。
+
+使用 ACME 证书后，客户端**不需要导入根证书**，也不需要再执行下文的 `certutil` / `update-ca-certificates`。
+
 ### 信任自己的服务器证书
 
-默认文件位于 `${CROSSDESK_DATA_DIR}/certs/`：
+不配置 ACME 时，默认文件位于 `${CROSSDESK_DATA_DIR}/certs/`：
 
 | 文件 | 用途 |
 | --- | --- |
@@ -185,6 +216,35 @@ curl --fail https://your-domain.example.com:9099/stats
 服务端不再统计或返回累计在线、累计控制、累计被控时长。旧数据库中的对应列保留但停止读写，新数据库不创建这些列；本次在线与远控时长继续提供。
 
 时长单位为秒。管理后台的明细接口使用 `/api/admin/*`，需要管理登录；公共状态接口不会返回设备明细。
+
+<a id="account"></a>
+
+## 账号、同账号免密与拼图验证码
+
+服务端在存在账号（`/admin/accounts` 里至少一个）时启用账号闸门：
+
+- **同账号设备互连不需要密码。** 两台设备登录同一账号后，它们之间的远控会话服务端直接放行，被控端设过的连接密码、是否首次连接、是否刚改过密码都不影响。客户端对同账号设备不必保存密码；**非同账号**设备仍按原来的方式校验连接密码。
+- **设备登录需要先过拼图。** 设备首次登录（或换了账号、换了设备密钥、票据过期）时服务端回 `{"status":"fail","reason":"captcha_required","error_code":"CAPTCHA_REQUIRED"}`，客户端随后调用同一条 HTTPS 端口上的两条路由：
+
+  ```bash
+  # 取一张缺口拼图（图片为 base64，不含答案）
+  curl --fail --cacert ... https://<host>:9099/api/captcha/challenge
+
+  # 用户横向拖动后提交水平偏移（value 为像素值）
+  curl --fail --cacert ... -X POST https://<host>:9099/api/captcha/verify \
+    -H 'Content-Type: application/json' \
+    -d '{"challenge_id":"<上一步返回值>","value":"132"}'
+  # 成功回 {"ticket":"<43 字符>","expires_in":300}
+  ```
+
+  把 `ticket` 作为 `captcha_ticket` 字段重发 `login`，通过后回包带 `device_login_ticket`；此后这台设备用该票据跳过拼图，有效期由 `CROSSDESK_DEVICE_TICKET_DAYS` 控制并在每次登录时续期。
+- 拼图票据**一次性、5 分钟、绑定来源 IP 段**（IPv4 `/24`、IPv6 `/48`）。反向代理时必须让服务端看到真实客户端地址，否则同一出口下的其它客户端无法复用票据。
+- 拼图失败与密码失败共用一套限流：来源 20 次 / 目标 5 次 / 900 秒窗口，指数退避 60 秒起、最长 4 小时。锁定状态在管理后台 **风控** 页可查，也能在那里手动加锁 / 解锁。
+- 登录记录写入 `login_audit`（保留 `CROSSDESK_LOG_RETENTION_DAYS` 天），`GET /api/admin/login-audit` 可按账号、设备、事件查询。
+- 管理后台登录（`/api/admin/login`）同样需要 `captcha_ticket`，前端会自己先调上面两条接口。
+- **不做旧客户端兼容**：不认识 `CAPTCHA_REQUIRED` 的旧客户端会直接登录失败，升级时必须服务端与客户端同版本发布。
+- 只想在可信内网关掉拼图时，把 `.env` 的 `CROSSDESK_CAPTCHA_ADDR` **留空**并重建信令容器；只有空地址表示关闭。
+- 改账号密码用 `change_account_password`（需旧密码）；成功后该账号**其它设备全部作废**——解绑、清空登录公钥、删免拼图票据与重连票据，下次登录要重新输密码并重新过拼图。
 
 <a id="build"></a>
 

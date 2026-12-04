@@ -2,7 +2,7 @@
 
 [Project overview](../README_EN.md) · [中文](DEPLOYMENT.md)
 
-[Run services](#run-services) · [ICE endpoints](#ice) · [Certificates and clients](#clients) · [Status API](#stats) · [Build](#build)
+[Run services](#run-services) · [ICE endpoints](#ice) · [Certificates and clients](#clients) · [Accounts and the captcha](#account) · [Status API](#stats) · [Build](#build)
 
 ## Run services
 
@@ -34,6 +34,13 @@ Complete these values in a text editor and replace every example address. Public
 | `COTURN_STATELESS_NONCE_SECRET` | Separately generated, persistent nonce secret |
 | `CROSSDESK_DATA_DIR` | Host data/certificate directory; defaults to `/var/lib/crossdesk` |
 | `CROSSDESK_LOG_DIR` | Host application-log directory; defaults to `/var/log/crossdesk` |
+| `CROSSDESK_TLS_CERT_PATH` / `CROSSDESK_TLS_KEY_PATH` | **Absolute paths** of the certificate chain and private key the server serves; point them at whatever filenames your ACME client publishes. Empty keeps `certs/api.crossdesk.cn_*` |
+| `LUCKY_CERT_DIR` | Host directory the ACME client (Lucky) writes to; mounted read-only. Defaults to `${CROSSDESK_DATA_DIR}/certs` |
+| `CROSSDESK_TLS_CERT_FILE` / `CROSSDESK_TLS_KEY_FILE` | Coturn only: the basenames of the two paths above (it mounts a directory, not files) |
+| `CROSSDESK_CAPTCHA_ADDR` | Slide-captcha sidecar `host:port`, default `127.0.0.1:8080`; **empty disables the gate** |
+| `CROSSDESK_DEVICE_TICKET_DAYS` | Device puzzle-exemption ticket lifetime, default `90` (`1`–`3650`), renewed on every login |
+
+When using Lucky or another ACME client, point `LUCKY_CERT_DIR` at its output directory and set `CROSSDESK_TLS_CERT_PATH` / `CROSSDESK_TLS_KEY_PATH` to the chain and key inside it (container paths, for example `/var/lib/crossdesk/certs/example.com.crt`). The server polls the files every `CROSSDESK_TLS_RELOAD_INTERVAL_MS` (default 60000) and reloads them on renewal, **without a container restart**. A renewal whose `notAfter` is earlier than the loaded certificate is refused with a warning, and a failed reload keeps the previous certificate.
 
 Run the following twice and use the two different outputs for the two secret fields above:
 
@@ -65,7 +72,9 @@ sudo docker compose up -d --no-build
 sudo docker compose ps
 ```
 
-`crossdesk_server` creates its certificate and database on first startup; `crossdesk_coturn` waits for the certificate files. The Compose health check only verifies that the key/certificate files exist. Also verify the status API below and an actual client connection.
+`crossdesk_server` creates its certificate and database on first startup; `crossdesk_coturn` waits for the certificate files. `crossdesk_captcha` (the slide-captcha sidecar) runs with `network_mode: host` and listens on loopback only: **publish no port for it, and never point `CROSSDESK_CAPTCHA_ADDR` at a public address** — its `/api/v1/manage/*` routes have no authentication layer to fall back on. The Compose health check only verifies that the key/certificate files exist. Also verify the status API below and an actual client connection.
+
+> Pulling from `docker.io` often times out in mainland China. Set `CROSSDESK_CAPTCHA_IMAGE` in `.env` to a mirror prefix such as `docker.1ms.run/wenlng/go-captcha-service:1.0.5`; keep the tag at `1.0.5`, since the server only accepts `data == "ok"` from `check-data`.
 
 All connection examples below use the Compose default, **9099**. If you change it, update subsequent URLs and client settings as well. Running the binary directly without a port argument defaults to **9090**.
 
@@ -97,9 +106,31 @@ Clients advertising `ice_config_version: 1` receive a complete, expiring session
 
 ## Certificates and client setup
 
+### Certificates from Lucky or another ACME client
+
+For production, let Lucky (or any ACME client) issue a domain certificate and bind-mount its directory read-only:
+
+1. Configure an ACME certificate for the domain (with the correct SANs) in Lucky; note its output directory, say `/path/to/lucky/certs`.
+2. In `.env`:
+
+   ```dotenv
+   LUCKY_CERT_DIR=/path/to/lucky/certs
+   CROSSDESK_TLS_CERT_PATH=/var/lib/crossdesk/certs/example.com_bundle.crt
+   CROSSDESK_TLS_KEY_PATH=/var/lib/crossdesk/certs/example.com.key
+   CROSSDESK_TLS_CERT_FILE=example.com_bundle.crt
+   CROSSDESK_TLS_KEY_FILE=example.com.key
+   ```
+
+   The `/var/lib/crossdesk/certs` prefix is the fixed in-container mount point and the filenames are free-form; the last two variables are for Coturn and must match the final path components.
+3. After `docker compose up -d --no-build`, check the log for `TLS material: cert=..., key=..., reload_interval_ms=...` and `TLS context loaded and published`.
+4. Renewals need **no restart**: the server notices the file change within 60 seconds (configurable), hot-reloads, and logs the new reload while existing connections stay up.
+5. If the log shows `TLS certificate expires earlier than the loaded one; refusing to publish a stale renewal`, the ACME client wrote a truncated or rolled-back certificate. Make it write a temporary file and rename it, then retry.
+
+With an ACME certificate, clients need **no** root import and you can skip the `certutil` / `update-ca-certificates` steps below.
+
 ### Trust your server's certificate
 
-Default files are stored under `${CROSSDESK_DATA_DIR}/certs/`:
+Without ACME, default files are stored under `${CROSSDESK_DATA_DIR}/certs/`:
 
 | File | Purpose |
 | --- | --- |
@@ -185,6 +216,35 @@ curl --fail https://your-domain.example.com:9099/stats
 Cumulative online, controlling, and controlled durations are no longer collected or returned. Legacy database columns remain unused for compatibility; new databases omit them. Current online and remote-session durations remain available.
 
 Durations are in seconds. Detailed admin APIs use `/api/admin/*` and require admin login; the public status API does not return device details.
+
+<a id="account"></a>
+
+## Accounts, same-account passwordless control and the captcha
+
+The account gate turns on as soon as at least one account exists (`/admin/accounts`):
+
+- **Same-account devices need no password.** Once two devices are logged into the same account, the server authorizes their remote-control sessions directly. Whether the host set a connection password, whether this is the first connection, and whether the password was just changed make no difference. Clients do not need to store passwords for same-account devices; **other accounts** still require the connection password as before.
+- **Device login requires the slide puzzle first.** On the first login — or after an account switch, a device-key change, or ticket expiry — the server answers `{"status":"fail","reason":"captcha_required","error_code":"CAPTCHA_REQUIRED"}`. The client then calls two routes on the same HTTPS port:
+
+  ```bash
+  # Fetch a slide challenge (base64 images, no answer)
+  curl --fail --cacert ... https://<host>:9099/api/captcha/challenge
+
+  # Submit the horizontal offset after the user drags (value is in pixels)
+  curl --fail --cacert ... -X POST https://<host>:9099/api/captcha/verify \
+    -H 'Content-Type: application/json' \
+    -d '{"challenge_id":"<id from above>","value":"132"}'
+  # Success returns {"ticket":"<43 chars>","expires_in":300}
+  ```
+
+  Resend `login` with the ticket in the `captcha_ticket` field. A successful login returns `device_login_ticket`; that ticket then skips the puzzle, lives for `CROSSDESK_DEVICE_TICKET_DAYS`, and is renewed on every login.
+- Tickets are **single-use, valid for 5 minutes, and bound to an address block** (IPv4 `/24`, IPv6 `/48`). Behind a reverse proxy the server must see the real client address, otherwise clients behind the same egress cannot reuse their ticket.
+- Puzzle failures and password failures share one limiter: 20 source failures / 5 target failures per 900-second window, with exponential backoff starting at 60 seconds and capped at 4 hours. See the admin **Risk controls** page for current locks and to lock/unlock manually.
+- Logins are recorded in `login_audit` (retained for `CROSSDESK_LOG_RETENTION_DAYS` days); `GET /api/admin/login-audit` filters by account, device, and event.
+- Admin login (`/api/admin/login`) also requires a `captcha_ticket`; the dashboard fetches it through the same two routes.
+- **No old-client compatibility**: a client that does not understand `CAPTCHA_REQUIRED` simply fails to log in, so the server and clients must ship in the same version.
+- To disable the puzzle on a trusted LAN, leave `CROSSDESK_CAPTCHA_ADDR` **empty** and recreate the signaling container; only an empty address turns the gate off.
+- Account password changes go through `change_account_password` (old password required). Success **invalidates every other device** of that account — unbinding it, clearing its login key, and deleting its puzzle-exemption and reconnect tickets — so those devices must re-enter the password and solve a new puzzle.
 
 <a id="build"></a>
 
