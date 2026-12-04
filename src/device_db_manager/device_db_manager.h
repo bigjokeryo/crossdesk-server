@@ -95,6 +95,49 @@ struct AccountInfo {
   std::vector<std::string> device_ids;
 };
 
+// A contact row is the address book of one account: the devices bound to it
+// (member) plus the devices its own devices talked to (visited). The alias and
+// group are the only editable parts; ordering stays on each client.
+struct AccountContact {
+  std::string device_id;
+  std::string relation;  // member | visited
+  int64_t first_seen_at = 0;
+  int64_t last_connected_at = 0;
+  std::string alias;
+  std::string group_name;
+};
+
+// One append-only login/security event. Entries are written by the signaling
+// worker and the admin console, and pruned by the maintenance sweep.
+struct LoginAuditEntry {
+  int64_t id = 0;
+  std::string account_username;
+  std::string device_id;
+  std::string event;
+  std::string source_address;
+  std::string client_platform;
+  std::string detail;
+  int64_t created_at = 0;
+};
+
+// The bearer token is returned once at issue time; the database only keeps a
+// digest. Verification is bound to device_id, account and login key so a
+// reused token from another account or key cannot pass.
+struct DeviceLoginTicket {
+  std::string token;
+  int64_t expires_at = 0;
+};
+
+struct DeviceLoginTicketInfo {
+  std::string device_id;
+  std::string account_username;
+  std::string login_public_key;
+  std::string token_hash;
+  int64_t expires_at = 0;
+  int64_t created_at = 0;
+  int64_t last_used_at = 0;
+};
+
 class DeviceDBManager {
  public:
   enum class OpenMode { ReadWrite, ReadOnly };
@@ -256,10 +299,71 @@ class DeviceDBManager {
   // DeleteAccount (above) also unbinds the account's devices. A device removed
   // from the database drops its binding through a trigger.
 
+  // ---- Address book (account contacts) --------------------------------------
+  // member: the account's own bound devices. visited: devices this account's
+  // devices connected to. Both upserts keep first_seen_at and the alias/group.
+  bool UpsertAccountContact(const std::string& account_username,
+                            const std::string& device_id,
+                            const std::string& relation,
+                            int64_t last_connected_at);
+  std::vector<AccountContact> ListAccountContacts(
+      const std::string& account_username);
+  // Only alias/group change; returns false when the account does not list the
+  // device. Empty values clear the field.
+  bool UpdateAccountContact(const std::string& account_username,
+                            const std::string& device_id,
+                            const std::string& alias,
+                            const std::string& group_name);
+  // Drops visited rows whose device has been silent for retention_days.
+  size_t CleanupAccountContacts(int retention_days);
+
+  // ---- Login audit ----------------------------------------------------------
+  // The event vocabulary is fixed so the console can filter on it.
+  static bool IsKnownLoginEvent(const std::string& event);
+  bool RecordLoginAudit(const std::string& account_username,
+                        const std::string& device_id, const std::string& event,
+                        const std::string& source_address,
+                        const std::string& client_platform,
+                        const std::string& detail);
+  std::vector<LoginAuditEntry> ListLoginAudit(const std::string& account_username,
+                                              const std::string& device_id,
+                                              const std::string& event,
+                                              size_t limit, size_t offset);
+  size_t CountLoginAudit(const std::string& account_username,
+                         const std::string& device_id,
+                         const std::string& event);
+  size_t CleanupLoginAudit(int retention_days);
+
+  // ---- Long-lived device login tickets (captcha exemption) ------------------
+  // Issued only after a captcha passed, bound to the device, its account and
+  // its login key. Any login refreshes the expiry; a new issue replaces the
+  // previous ticket, so a device holds at most one.
+  std::optional<DeviceLoginTicket> IssueDeviceLoginTicket(
+      const std::string& device_id, const std::string& account_username,
+      const std::string& login_public_key, int lifetime_days);
+  std::optional<DeviceLoginTicketInfo> GetDeviceLoginTicket(
+      const std::string& device_id);
+  // Constant-time digest comparison; a mismatch, an expiry or a changed
+  // account/key invalidates the stored ticket and returns nullopt with
+  // *state set to the reason (missing/expired/account_mismatch/
+  // device_key_changed) so login can report it.
+  std::optional<int64_t> VerifyDeviceLoginTicket(
+      const std::string& device_id, const std::string& token,
+      const std::string& account_username,
+      const std::string& login_public_key, std::string* state);
+  bool TouchDeviceLoginTicket(const std::string& device_id, int lifetime_days);
+  bool DeleteDeviceLoginTicket(const std::string& device_id);
+  size_t DeleteDeviceLoginTicketsForAccount(
+      const std::string& account_username,
+      const std::string& keep_device_id = "");
+  size_t CleanupExpiredDeviceLoginTickets();
+
  private:
   void InitDB();
   std::string GenerateDeviceId();
   bool DeviceIdExists(const std::string& device_id);
+  // Caller already holds db_mutex_.
+  bool DeleteDeviceLoginTicketLocked(const std::string& device_id);
   int64_t GetRuntimeLastSeen();
   void InitDailyControllerActivity();
   void RefreshDailyControllerActivity(int64_t now);

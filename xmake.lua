@@ -104,6 +104,13 @@ target("device_retention_test")
     add_files("tests/device_retention_test.cpp")
     add_includedirs("src/device_db_manager", "src/log")
 
+target("account_contacts_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("device_db_manager")
+    add_files("tests/account_contacts_test.cpp")
+    add_includedirs("src/device_db_manager", "src/log")
+
 target("transmission_manager_test")
     set_kind("binary")
     set_default(false)

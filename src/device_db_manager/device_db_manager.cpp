@@ -428,6 +428,51 @@ void DeviceDBManager::InitDB() {
       "WHERE devices.device_id=account_devices.device_id);",
       "initialize server-side accounts");
 
+  // The address book, the login audit trail and the captcha exemption tickets
+  // are all keyed by account or device, so they are created next to the account
+  // tables. Rows are never migrated: every table starts empty on upgrade and
+  // fills up as clients log in and connect again.
+  ExecuteSchemaStatement(db_,
+      "CREATE TABLE IF NOT EXISTS account_contacts ("
+      "account_username TEXT NOT NULL,"
+      "device_id TEXT NOT NULL,"
+      "relation TEXT NOT NULL CHECK(relation IN ('member','visited')),"
+      "first_seen_at INTEGER NOT NULL,"
+      "last_connected_at INTEGER NOT NULL DEFAULT 0,"
+      "alias TEXT NOT NULL DEFAULT '',"
+      "group_name TEXT NOT NULL DEFAULT '',"
+      "PRIMARY KEY (account_username, device_id)"
+      ");"
+      "CREATE TABLE IF NOT EXISTS login_audit ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "account_username TEXT NOT NULL DEFAULT '',"
+      "device_id TEXT NOT NULL DEFAULT '',"
+      "event TEXT NOT NULL,"
+      "source_address TEXT NOT NULL DEFAULT '',"
+      "client_platform TEXT NOT NULL DEFAULT '',"
+      "detail TEXT NOT NULL DEFAULT '',"
+      "created_at INTEGER NOT NULL"
+      ");"
+      "CREATE TABLE IF NOT EXISTS device_login_tickets ("
+      "device_id TEXT PRIMARY KEY,"
+      "account_username TEXT NOT NULL,"
+      "token_hash TEXT NOT NULL,"
+      "login_public_key TEXT NOT NULL DEFAULT '',"
+      "expires_at INTEGER NOT NULL,"
+      "created_at INTEGER NOT NULL,"
+      "last_used_at INTEGER NOT NULL DEFAULT 0"
+      ");",
+      "initialize account contacts, login audit and device login tickets");
+
+  // A removed device must not keep an address-book entry or a captcha
+  // exemption, otherwise a recycled identity would inherit them.
+  ExecuteSchemaStatement(db_,
+      "CREATE TRIGGER IF NOT EXISTS account_contact_device_delete "
+      "AFTER DELETE ON devices BEGIN "
+      "DELETE FROM account_contacts WHERE device_id=OLD.device_id;"
+      "DELETE FROM device_login_tickets WHERE device_id=OLD.device_id; END;",
+      "initialize device contact cleanup trigger");
+
   // The admin console can reveal an account password, so keep a sealed copy
   // next to the verifier. Older databases get the column added on upgrade.
   if (!ColumnExists(db_, "accounts", "password_secret")) {
@@ -586,7 +631,25 @@ void DeviceDBManager::InitDB() {
        "create idx_remote_control_sessions_norm_host"},
       {"CREATE INDEX IF NOT EXISTS idx_remote_control_sessions_host_tx "
        "ON remote_control_sessions(host_id, transmission_id);",
-       "create idx_remote_control_sessions_host_tx"}};
+       "create idx_remote_control_sessions_host_tx"},
+      {"CREATE INDEX IF NOT EXISTS idx_account_contacts_last "
+       "ON account_contacts(account_username, last_connected_at DESC);",
+       "create idx_account_contacts_last"},
+      {"CREATE INDEX IF NOT EXISTS idx_account_contacts_device "
+       "ON account_contacts(device_id);",
+       "create idx_account_contacts_device"},
+      {"CREATE INDEX IF NOT EXISTS idx_login_audit_account_time "
+       "ON login_audit(account_username, created_at DESC);",
+       "create idx_login_audit_account_time"},
+      {"CREATE INDEX IF NOT EXISTS idx_login_audit_device_time "
+       "ON login_audit(device_id, created_at DESC);",
+       "create idx_login_audit_device_time"},
+      {"CREATE INDEX IF NOT EXISTS idx_login_audit_created_at "
+       "ON login_audit(created_at);",
+       "create idx_login_audit_created_at"},
+      {"CREATE INDEX IF NOT EXISTS idx_device_login_tickets_expires "
+       "ON device_login_tickets(expires_at);",
+       "create idx_device_login_tickets_expires"}};
   for (const auto& index : indexes) {
     ExecuteSchemaStatement(db_, index.first, index.second);
   }
