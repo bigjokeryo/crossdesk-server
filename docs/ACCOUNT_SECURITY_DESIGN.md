@@ -247,11 +247,12 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 
 ## 4. 锁定可视化与解锁
 
-服务端已有完整限流，本次只补管理面：
+**不需要新接口**：管理后台的「风控」（`/admin/risk`）面板已经满足全部需求，本次只把它和拼图失败接上。
 
-- `GET /api/admin/risk/locks`：返回 `{scope, target, locked_until, remaining_seconds, reason}` 列表（来自 `DeviceAuthLimiter::Snapshot()` + `auth_source_rules`）。
-- `POST /api/admin/risk/locks/clear`：`{scope, target}`，需要 CSRF + 管理员会话，写审计。
-- 后台新增"锁定状态"面板，显示倒计时，支持单个/全部解锁。
+- `GET /api/admin/risk` 返回的每一行就是「锁定记录」：`scope`（controller/ip/pair）、`target`、`failures`/`threshold`、`retry_after`（剩余锁定秒数，>0 即锁定中）、`reset_after`、`manual`、`reason`、`operations`、`expires_at`。页面每 5 秒刷新并显示倒计时。
+- `POST /api/admin/risk` 的 `{action:"restrict"}` / `{action:"clear"}` 就是加锁与解锁：需要管理员会话 + `X-CrossDesk-CSRF`；`clear` 同时清 `auth_source_rules` 行与该来源下所有 destination 记录（`ClearMatching`，保留在途预留的 generation 检查）；每次操作写 `LOG_INFO` 审计。
+- **拼图失败已计入同一套预算**：`ApplyDeviceCaptchaGate()` 失败时用 `DeviceAuthLimiter::Verify(principal, pair, []{return false;}, Operation::DeviceLogin)` 记一次失败，所以后台「失败次数」把密码错误与拼图错误合并计数，`operations` 列会显示 `device_login`。来源键是已认证设备 ID（未认证时退回来源 IP），与密码失败完全同构——这意味着**拼图猜解不比密码猜解更便宜**，且锁定后两台设备都从同一个 `retry_after` 冷却里恢复。
+- 复核密码失败（`/api/admin/device-data/*` 的 `Reauthenticate`）用的是 `AdminAuth` 自己的 `reauth_failures_`（5 次/1 分钟），不进这张表。
 
 ---
 
@@ -382,7 +383,7 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 4. ✅ `SignalServer`：`/api/captcha/challenge`、`/api/captcha/verify` 两条 HTTP 路由（反代 sidecar）；TLS 路径参数化（`CROSSDESK_TLS_CERT_PATH`/`CROSSDESK_TLS_KEY_PATH`/`CROSSDESK_TLS_RELOAD_INTERVAL_MS`），`notAfter` 倒退保护，重载失败保留旧 context。
 5. ✅ `compose.yaml`：新增 `captcha` 服务（`${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`）+ `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`；server 与 `docker/start.sh` 全量证书参数化；coturn 复用同一组证书文件变量。
 6. ✅ `AdminController`：`/api/admin/login` 接入验证码（缺票回 400 `captcha_required`）；新增 `/api/admin/login-audit` 查询接口。
-   - 待补：`/api/admin/risk/locks` 锁定列表 + 清除接口与后台面板（§4）**尚未实现**。
+   - 锁定视觉化与解锁复用现成的 `/admin/risk` 面板与 `/api/admin/risk` 接口（§4），**未新增 `/api/admin/risk/locks`**。
 7. ✅ 单元测试：新增 `tests/account_contacts_test.cpp`（存储层）、`tests/captcha_service_test.cpp`（票据与地址桶）、`tests/account_security_test.cpp`（端到端：闸门、票据、通讯录、设备管理、改密）；全量 11 个测试 target 通过。
 
 ### Phase 2 — 部署
@@ -438,5 +439,4 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 ## 11. 待确认
 
 1. 通讯录里的「refused/被拒绝」类记录是否要保留（现在设计只有 member/visited 两类）？
-2. 管理后台「锁定状态」面板（§4）尚未实现——`/api/admin/risk/locks` 与清除接口留待 Phase 1.5 或 Phase 2。
-3. `change_account_password` 的新密码强度目前只校验长度 8..64 且新旧不同，是否要强制大小写+数字（设备永久密码 `ValidPermanentPassword` 已有更严的规则）？
+2. `change_account_password` 的新密码强度目前只校验长度 8..64 且新旧不同，是否要强制大小写+数字（设备永久密码 `ValidPermanentPassword` 已有更严的规则）？
