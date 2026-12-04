@@ -40,6 +40,11 @@ struct CaptchaChallengeData {
   int image_height = 0;
   int tile_width = 0;
   int tile_height = 0;
+  // Where the sidecar drew the tile in the thumbnail strip (its display_x /
+  // display_y). Not an answer: the client reports where the user actually
+  // dropped the tile on the master image instead.
+  int display_x = 0;
+  int display_y = 0;
 };
 
 class CaptchaBackend {
@@ -84,6 +89,10 @@ class CaptchaService {
     int image_height = 0;
     int tile_width = 0;
     int tile_height = 0;
+    // The tile's resting position in the thumbnail strip, so the client can
+    // keep it visually aligned with the slot shape before the drag starts.
+    int display_x = 0;
+    int display_y = 0;
     int ttl_seconds = 0;
   };
 
@@ -115,7 +124,10 @@ class CaptchaService {
   std::optional<Challenge> CreateChallenge(const std::string& source_address,
                                            std::string* error);
 
-  // Verifies one offset for a challenge and, on success, issues a ticket.
+  // Verifies one answer for a challenge and, on success, issues a ticket.
+  // `value` is what the client reports the user did: for slide captchas a
+  // "x,y" absolute position of the dropped tile on the master image (NOT an
+  // offset). An unparseable value is rejected without asking the sidecar.
   VerifyResult Verify(const std::string& challenge_id,
                       const std::string& value,
                       const std::string& source_address);

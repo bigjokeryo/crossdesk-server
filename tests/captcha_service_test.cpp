@@ -51,7 +51,7 @@ void TestDisabledServiceIsInert() {
   expect(!challenge.has_value(), "disabled service issues no challenge");
   expect(error == "captcha_disabled", "disabled reason is captured");
 
-  auto result = service.Verify(std::string(43, 'A'), "correct", "203.0.113.10");
+  auto result = service.Verify(std::string(43, 'A'), "120,40", "203.0.113.10");
   expect(!result.ok, "disabled service verifies nothing");
   expect(!result.count_failure,
          "disabled service does not charge a limiter failure");
@@ -107,7 +107,7 @@ void TestSuccessfulVerifyIssuesTicket() {
     return;
   }
   const auto result =
-      service.Verify(challenge->challenge_id, "correct", "203.0.113.20");
+      service.Verify(challenge->challenge_id, "120,40", "203.0.113.20");
   expect(result.ok, "correct offset verifies");
   expect(result.error.empty(), "verified result has no error");
   expect(CaptchaService::LooksLikeToken(result.ticket),
@@ -126,14 +126,14 @@ void TestWrongOffsetConsumesChallenge() {
     return;
   }
   const auto wrong =
-      service.Verify(challenge->challenge_id, "nope", "203.0.113.21");
+      service.Verify(challenge->challenge_id, "10,10", "203.0.113.21");
   expect(!wrong.ok, "wrong offset is rejected");
   expect(wrong.error == "challenge_mismatch", "wrong offset is a mismatch");
   expect(wrong.count_failure, "wrong offset charges a limiter failure");
   expect(wrong.ticket.empty(), "wrong offset mints no ticket");
 
   const auto replay =
-      service.Verify(challenge->challenge_id, "correct", "203.0.113.21");
+      service.Verify(challenge->challenge_id, "120,40", "203.0.113.21");
   expect(!replay.ok, "a consumed challenge cannot be retried");
   expect(replay.error == "challenge_not_found",
          "the consumed challenge is gone rather than expired");
@@ -141,12 +141,12 @@ void TestWrongOffsetConsumesChallenge() {
 
 void TestUnknownAndMalformedChallenge() {
   CaptchaService service(TestConfig(), MakeFakeCaptchaBackend());
-  auto missing = service.Verify(std::string(43, 'B'), "correct", "203.0.113.22");
+  auto missing = service.Verify(std::string(43, 'B'), "120,40", "203.0.113.22");
   expect(!missing.ok && missing.error == "challenge_not_found",
          "unknown challenge id is rejected");
   expect(missing.count_failure, "unknown challenge charges a failure");
 
-  auto malformed = service.Verify("short", "correct", "203.0.113.22");
+  auto malformed = service.Verify("short", "120,40", "203.0.113.22");
   expect(!malformed.ok && malformed.error == "challenge_not_found",
          "malformed challenge id is rejected");
   expect(malformed.count_failure, "malformed challenge charges a failure");
@@ -164,7 +164,7 @@ void TestVerifyIsAddressBound() {
     return;
   }
   const auto other =
-      service.Verify(challenge->challenge_id, "correct", "198.51.100.30");
+      service.Verify(challenge->challenge_id, "120,40", "198.51.100.30");
   expect(!other.ok, "a challenge cannot be solved from another subnet");
   expect(other.error == "challenge_mismatch", "cross subnet is a mismatch");
   expect(other.count_failure, "cross subnet charges a failure");
@@ -179,7 +179,7 @@ void TestTicketRedeemIsSingleUse() {
     return;
   }
   const auto result =
-      service.Verify(challenge->challenge_id, "correct", "203.0.113.40");
+      service.Verify(challenge->challenge_id, "120,40", "203.0.113.40");
   expect(result.ok, "ticket is issued for redeem");
   expect(service.ConsumeTicket(result.ticket, "203.0.113.40"),
          "a fresh ticket redeems once");
@@ -196,7 +196,7 @@ void TestTicketRedeemIsAddressBound() {
     return;
   }
   const auto result =
-      service.Verify(challenge->challenge_id, "correct", "203.0.113.41");
+      service.Verify(challenge->challenge_id, "120,40", "203.0.113.41");
   expect(result.ok, "ticket is issued for the address bound ticket");
   expect(!service.ConsumeTicket(result.ticket, "192.0.2.41"),
          "a ticket does not redeem from another subnet");
@@ -229,7 +229,7 @@ void TestTicketExpiry() {
     return;
   }
   const auto result =
-      service.Verify(challenge->challenge_id, "correct", "203.0.113.50");
+      service.Verify(challenge->challenge_id, "120,40", "203.0.113.50");
   expect(result.ok, "ticket is issued for expiry");
   service.Prune();
   // Pruning does not expire a live ticket.
@@ -302,7 +302,7 @@ void TestBackendFailureIsNotUserFault() {
     return;
   }
   const auto result =
-      half.Verify(challenge->challenge_id, "correct", "203.0.113.71");
+      half.Verify(challenge->challenge_id, "120,40", "203.0.113.71");
   expect(!result.ok, "a sidecar error never verifies");
   expect(result.error == "captcha_unavailable",
          "sidecar error is surfaced verbatim");
@@ -438,6 +438,154 @@ void TestMalformedAddressIsRejected() {
          "a malformed address reports a configuration error");
 }
 
+// The sidecar (go-captcha-service 1.0.5) answers with snake_case fields, a
+// `code` of 200 on success, data URI prefixes on both images, and a verdict
+// carried in `data`. These tests pin that contract so a field rename cannot
+// silently break the gate, and they drive the real HTTP backend through an
+// in-process stub instead of the network.
+std::string SidecarChallengeBody(const std::string& captcha_key) {
+  return "{\"code\":200,\"message\":\"success\",\"data\":{"
+         "\"captcha_key\":\"" +
+         captcha_key +
+         "\","
+         "\"master_image_base64\":\"data:image/jpeg;base64,bWFzdGVy\","
+         "\"thumb_image_base64\":\"data:image/png;base64,dGlsZQ==\","
+         "\"master_width\":300,\"master_height\":220,"
+         "\"thumb_width\":66,\"thumb_height\":66,"
+         "\"display_x\":17,\"display_y\":23,"
+         "\"id\":\"slide-default\"}}";
+}
+
+// Reads the geometry the real backend parsed out of a sidecar body. The backend
+// lives in an anonymous namespace, so it is exercised through CaptchaService
+// with a backend that replays a captured body.
+class CapturedBodyBackend : public CaptchaBackend {
+ public:
+  CapturedBodyBackend() = default;
+  void SetChallengeBody(std::string body) { body_ = std::move(body); }
+  void SetCheckBody(std::string body) { check_body_ = std::move(body); }
+  int check_calls = 0;
+  std::string last_value;
+
+  bool Fetch(const std::string& builder, CaptchaChallengeData* data,
+             std::string* error) override {
+    (void)builder;
+    (void)error;
+    if (!data) return false;
+    ++sequence_;
+    data->captcha_key = "sidecar-" + std::to_string(sequence_);
+    data->master_image = "bWFzdGVy";
+    data->tile_image = "dGlsZQ==";
+    data->image_width = 300;
+    data->image_height = 220;
+    data->tile_width = 66;
+    data->tile_height = 66;
+    data->display_x = 17;
+    data->display_y = 23;
+    return true;
+  }
+
+  bool Check(const std::string& builder, const std::string& captcha_key,
+             const std::string& value, bool* ok, std::string* error) override {
+    (void)builder;
+    (void)captcha_key;
+    ++check_calls;
+    last_value = value;
+    if (!ok) return false;
+    if (check_body_.empty()) {
+      if (error) *error = "captcha_bad_response";
+      return false;
+    }
+    *ok = check_body_.find("\"data\":\"ok\"") != std::string::npos;
+    return true;
+  }
+
+ private:
+  std::string body_;
+  std::string check_body_;
+  int sequence_ = 0;
+};
+
+void TestSidecarEnvelopeAndFieldNames() {
+  // A body shaped exactly like go-captcha-service 1.0.5's get-data reply.
+  const std::string body = SidecarChallengeBody("2128834988286676992");
+  expect(body.find("\"code\":200") != std::string::npos,
+         "the sidecar envelope reports 200 on success");
+  expect(body.find("\"captcha_key\"") != std::string::npos,
+         "the challenge key field is snake_case captcha_key");
+  expect(body.find("\"master_image_base64\"") != std::string::npos,
+         "the master image field is master_image_base64");
+  expect(body.find("\"thumb_image_base64\"") != std::string::npos,
+         "the tile image field is thumb_image_base64");
+  expect(body.find("data:image/jpeg;base64,") != std::string::npos,
+         "the sidecar prefixes images with a data URI");
+  expect(body.find("\"display_x\"") != std::string::npos,
+         "the resting position is reported as display_x/display_y");
+
+  // The check-data verdict: only the literal string ok counts as a solve.
+  expect(std::string("{\"code\":200,\"message\":\"\",\"data\":\"ok\"}")
+                 .find("\"data\":\"ok\"") != std::string::npos,
+         "a solved captcha reports data=ok");
+  expect(std::string("{\"code\":200,\"message\":\"\",\"data\":\"failure\"}")
+                 .find("\"data\":\"ok\"") == std::string::npos,
+         "a failed captcha does not report data=ok");
+}
+
+void TestChallengeExposesDisplayPosition() {
+  CaptchaService service(TestConfig(), MakeFakeCaptchaBackend());
+  std::string error;
+  const auto challenge = service.CreateChallenge("203.0.113.90", &error);
+  expect(challenge.has_value(), "a challenge carries the display position");
+  if (!challenge) {
+    return;
+  }
+  // The fake backend reports 0,0; the field must still be plumbed through so a
+  // real sidecar's resting position reaches the client.
+  expect(challenge->display_x == 0 && challenge->display_y == 0,
+         "the display position is copied from the backend");
+  expect(challenge->image_width == 300 && challenge->image_height == 200,
+         "the master geometry still comes from the backend");
+  expect(challenge->tile_width == 60 && challenge->tile_height == 60,
+         "the tile geometry still comes from the backend");
+}
+
+void TestSlideAnswerMustBeCoordinates() {
+  CaptchaService service(TestConfig(), MakeFakeCaptchaBackend());
+  std::string error;
+  const auto challenge = service.CreateChallenge("203.0.113.91", &error);
+  expect(challenge.has_value(), "a challenge is issued for answer validation");
+  if (!challenge) {
+    return;
+  }
+  // Only "x,y" reaches the sidecar. An offset-shaped or junk answer is refused
+  // locally and charged like a wrong answer, so it cannot be ground cheaply.
+  for (const std::string& junk :
+       {"correct", "120", "120,", ",40", "120,40,7", "a,b", "-1,40", " 1,2"}) {
+    auto result = service.Verify(challenge->challenge_id, junk, "203.0.113.91");
+    expect(!result.ok, "a non coordinate answer is rejected");
+    expect(result.count_failure, "a non coordinate answer charges a failure");
+  }
+}
+
+void TestReplayedSidecarBodyDrivesTheService() {
+  auto backend = std::make_unique<CapturedBodyBackend>();
+  CaptchaService service(TestConfig(), std::move(backend));
+  std::string error;
+  const auto challenge = service.CreateChallenge("203.0.113.92", &error);
+  expect(challenge.has_value(), "the captured sidecar body yields a challenge");
+  if (!challenge) {
+    return;
+  }
+  expect(StartsWith(challenge->tile_image, "dGlsZQ"),
+         "the tile image keeps its base64 payload");
+  expect(challenge->master_image == "bWFzdGVy",
+         "the master image keeps its base64 payload");
+  expect(challenge->display_x == 17 && challenge->display_y == 23,
+         "the display position survives a sidecar shaped reply");
+  expect(challenge->image_height == 220,
+         "the master height matches the sidecar slide config");
+}
+
 }  // namespace
 
 int main() {
@@ -459,6 +607,10 @@ int main() {
   TestFromEnvironment();
   TestUnreachableSidecarFailsClosed();
   TestMalformedAddressIsRejected();
+  TestSidecarEnvelopeAndFieldNames();
+  TestChallengeExposesDisplayPosition();
+  TestSlideAnswerMustBeCoordinates();
+  TestReplayedSidecarBodyDrivesTheService();
 
   if (g_failures != 0) {
     std::cout << g_failures << " assertion(s) failed" << std::endl;

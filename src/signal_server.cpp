@@ -108,9 +108,28 @@ void SetJsonResponse(server::connection_ptr con,
 // The captcha endpoints live outside the admin namespace: a device that has no
 // session yet must be able to fetch a puzzle. Keep the surface to exactly two
 // resources so nothing else accidentally becomes reachable pre-auth.
+//
+// The path is compared without its query string, matching how the admin routes
+// are matched: /api/captcha/challenge?x=1 is the same endpoint. websocketpp
+// hands over the raw request target, so an absolute-form target ("https://host
+// /api/...") is also reduced to its path.
+std::string RequestPath(const std::string& resource) {
+  std::string path = resource;
+  const size_t scheme = path.find("://");
+  if (scheme != std::string::npos) {
+    const size_t slash = path.find('/', scheme + 3);
+    path = slash == std::string::npos ? std::string("/") : path.substr(slash);
+  }
+  const size_t query_pos = path.find('?');
+  if (query_pos != std::string::npos) {
+    path = path.substr(0, query_pos);
+  }
+  return path;
+}
+
 bool IsCaptchaRoute(const std::string& resource) {
-  return resource == "/api/captcha/challenge" ||
-         resource == "/api/captcha/verify";
+  const std::string path = RequestPath(resource);
+  return path == "/api/captcha/challenge" || path == "/api/captcha/verify";
 }
 
 std::string EnvPath(const char* name) {
@@ -323,13 +342,13 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
   // store, one address-bucket policy, and the puzzle routes stay on the socket
   // the browser already has open.
   admin_controller_->SetCaptchaService(captcha_service_);
-  admin_read_controller_->SetCaptchaService(captcha_service_);
   admin_controller_->SetDeviceDataCleanupCallback([this](const std::string& id) {
     signal_negotiation_->ForgetPasswordChangeResults(id);
   });
   admin_read_controller_ = std::make_unique<AdminController>(
       admin_auth_.get(), presence_manager_.get(), transmission_manager_,
       admin_read_db_.get(), nullptr, std::chrono::milliseconds(1000));
+  admin_read_controller_->SetCaptchaService(captcha_service_);
   admin_read_controller_->SetNotificationService(
       notification_read_service_.get());
   admin_read_controller_->SetAuthLimiter(signal_negotiation_->AuthLimiter());
@@ -1046,9 +1065,10 @@ void SignalServer::OnHttp(websocketpp::connection_hdl hdl) {
   if (it == connections_.end()) return;
   CompleteHandshake(it->second, true);
   const auto resource = con->get_resource();
+  const std::string path = RequestPath(resource);
   const bool admin = AdminController::IsAdminRoute(resource);
   const bool captcha = IsCaptchaRoute(resource);
-  if (!admin && !captcha && resource != "/stats" && resource != "/api/stats") {
+  if (!admin && !captcha && path != "/stats" && path != "/api/stats") {
     SetJsonResponse(con, websocketpp::http::status_code::not_found,
                     {{"error", "not_found"}});
     return;
@@ -1179,7 +1199,7 @@ AdminHttpResponse SignalServer::HandleCaptcha(const AdminHttpRequest& request) {
     response.headers.push_back({"Access-Control-Max-Age", "600"});
     return response;
   }
-  if (request.resource == "/api/captcha/challenge") {
+  if (RequestPath(request.resource) == "/api/captcha/challenge") {
     if (request.method != "GET" && request.method != "POST") {
       return CaptchaError(405, "method_not_allowed");
     }
@@ -1200,6 +1220,8 @@ AdminHttpResponse SignalServer::HandleCaptcha(const AdminHttpRequest& request) {
                        {"image_height", challenge->image_height},
                        {"tile_width", challenge->tile_width},
                        {"tile_height", challenge->tile_height},
+                       {"display_x", challenge->display_x},
+                       {"display_y", challenge->display_y},
                        {"ttl_seconds", challenge->ttl_seconds},
                        {"builder", captcha_service_->config().builder}});
   }

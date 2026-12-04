@@ -29,6 +29,12 @@
 
 namespace {
 
+// The sidecar's envelope reports 200 on success, not 0.
+constexpr int kCaptchaEnvelopeOk = 200;
+// Loose upper bound for a slide answer coordinate: bigger than any master image
+// the sidecar is configured with, small enough to stay an int.
+constexpr int kMaxSlideCoordinate = 100000;
+
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kMaxResponseBytes = 512 * 1024;
@@ -334,7 +340,85 @@ int ParseJsonInt(const std::string& body, const std::string& key, int fallback) 
   return static_cast<int>(parsed);
 }
 
-// --- Bounded blocking HTTP/1.1 client ------------------------------------------
+// Reads one non-negative small integer that MUST be present, such as the five
+// geometry fields the sidecar always returns for slide captchas.
+bool ParseJsonRequiredInt(const std::string& body, const std::string& key,
+                          int* out) {
+  if (!out) {
+    return false;
+  }
+  std::string raw;
+  if (!FindJsonField(body, key, &raw, nullptr) || raw.empty()) {
+    return false;
+  }
+  const size_t dot = raw.find('.');
+  const std::string integer = dot == std::string::npos ? raw : raw.substr(0, dot);
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(integer.c_str(), &end, 10);
+  if (errno != 0 || end == integer.c_str() || *end != '\0') {
+    return false;
+  }
+  if (parsed < 0 || parsed > 1000000) {
+    return false;
+  }
+  *out = static_cast<int>(parsed);
+  return true;
+}
+
+// Strips the "data:image/jpeg;base64," prefix the sidecar puts in front of both
+// images. Returns the payload untouched when no prefix is present.
+std::string StripDataUriPrefix(const std::string& value) {
+  if (value.rfind("data:", 0) != 0) {
+    return value;
+  }
+  const size_t comma = value.find(',');
+  if (comma == std::string::npos || comma + 1 >= value.size()) {
+    return value;
+  }
+  // Only strip when the header actually declares base64, so a malformed value
+  // is passed through and rejected by the emptiness check upstream.
+  const size_t marker = value.find(";base64");
+  if (marker == std::string::npos || marker > comma) {
+    return value;
+  }
+  return value.substr(comma + 1);
+}
+
+// A slide answer is "x,y": two non-negative integers within the master image.
+// The upper bound is generous but finite so junk cannot reach the sidecar as
+// arbitrary text.
+bool ParseSlideAnswer(const std::string& value, int* x, int* y) {
+  if (!x || !y || value.empty() || value.size() > 64) {
+    return false;
+  }
+  const size_t comma = value.find(',');
+  if (comma == std::string::npos || comma == 0 || comma + 1 >= value.size()) {
+    return false;
+  }
+  if (value.find(',', comma + 1) != std::string::npos) {
+    return false;
+  }
+  const auto parse_part = [](const std::string& part, int* out) {
+    if (part.empty() || part.size() > 6) {
+      return false;
+    }
+    for (const char ch : part) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+    }
+    const long parsed = std::strtol(part.c_str(), nullptr, 10);
+    if (parsed < 0 || parsed > kMaxSlideCoordinate) {
+      return false;
+    }
+    *out = static_cast<int>(parsed);
+    return true;
+  };
+  return parse_part(value.substr(0, comma), x) &&
+         parse_part(value.substr(comma + 1), y);
+}
+
 
 struct HttpAddress {
   std::string host;
@@ -674,40 +758,66 @@ class HttpCaptchaBackend : public CaptchaBackend {
       }
       return false;
     }
-    // The envelope carries code/msg; a non-zero code means rejection.
+    // The envelope carries the status in `code`; 200 means accepted and anything
+    // a 200 HTTP status would mislead about (400 missing id, 404 unknown builder)
+    // arrives here as a non-200 code.
     const int code = ParseJsonInt(body, "code", 0);
-    if (code != 0) {
+    if (code != kCaptchaEnvelopeOk) {
       if (error) {
         *error = "captcha_unavailable";
       }
       return false;
     }
     CaptchaChallengeData parsed;
-    if (!FindJsonField(body, "captchaKey", &parsed.captcha_key, nullptr) ||
-        parsed.captcha_key.empty() || parsed.captcha_key.size() > 256) {
+    std::string captcha_key;
+    if (!FindJsonField(body, "captcha_key", &captcha_key, nullptr) ||
+        captcha_key.empty() || captcha_key.size() > 256) {
       if (error) {
         *error = "captcha_bad_response";
       }
       return false;
     }
-    if (!FindJsonField(body, "masterImage", &parsed.master_image, nullptr) ||
-        parsed.master_image.empty()) {
+    parsed.captcha_key = std::move(captcha_key);
+    std::string master_image;
+    if (!FindJsonField(body, "master_image_base64", &master_image, nullptr) ||
+        master_image.empty()) {
       if (error) {
         *error = "captcha_bad_response";
       }
       return false;
     }
-    if (!FindJsonField(body, "tileImage", &parsed.tile_image, nullptr) ||
-        parsed.tile_image.empty()) {
+    parsed.master_image = StripDataUriPrefix(master_image);
+    if (parsed.master_image.empty()) {
       if (error) {
         *error = "captcha_bad_response";
       }
       return false;
     }
-    parsed.image_width = ParseJsonInt(body, "imageWidth", 0);
-    parsed.image_height = ParseJsonInt(body, "imageHeight", 0);
-    parsed.tile_width = ParseJsonInt(body, "tileWidth", 0);
-    parsed.tile_height = ParseJsonInt(body, "tileHeight", 0);
+    std::string tile_image;
+    if (!FindJsonField(body, "thumb_image_base64", &tile_image, nullptr) ||
+        tile_image.empty()) {
+      if (error) {
+        *error = "captcha_bad_response";
+      }
+      return false;
+    }
+    parsed.tile_image = StripDataUriPrefix(tile_image);
+    if (parsed.tile_image.empty()) {
+      if (error) {
+        *error = "captcha_bad_response";
+      }
+      return false;
+    }
+    // The sidecar names the master image size image_* and the tile size thumb_*.
+    if (!ParseJsonRequiredInt(body, "master_width", &parsed.image_width) ||
+        !ParseJsonRequiredInt(body, "master_height", &parsed.image_height) ||
+        !ParseJsonRequiredInt(body, "thumb_width", &parsed.tile_width) ||
+        !ParseJsonRequiredInt(body, "thumb_height", &parsed.tile_height)) {
+      if (error) {
+        *error = "captcha_bad_response";
+      }
+      return false;
+    }
     if (parsed.image_width <= 0 || parsed.image_height <= 0 ||
         parsed.tile_width <= 0 || parsed.tile_height <= 0) {
       if (error) {
@@ -715,13 +825,26 @@ class HttpCaptchaBackend : public CaptchaBackend {
       }
       return false;
     }
+    // Optional: an older sidecar may omit the resting position, and a client can
+    // still drag the tile without it.
+    ParseJsonRequiredInt(body, "display_x", &parsed.display_x);
+    ParseJsonRequiredInt(body, "display_y", &parsed.display_y);
     *data = std::move(parsed);
     return true;
   }
 
   bool Check(const std::string& builder, const std::string& captcha_key,
              const std::string& value, bool* ok, std::string* error) override {
-    if (captcha_key.empty() || value.empty()) {
+    if (!ok) {
+      return false;
+    }
+    *ok = false;
+    int x = 0;
+    int y = 0;
+    if (captcha_key.empty() || !ParseSlideAnswer(value, &x, &y)) {
+      if (error) {
+        *error = "captcha_bad_response";
+      }
       return false;
     }
     std::string payload;
@@ -745,10 +868,14 @@ class HttpCaptchaBackend : public CaptchaBackend {
       }
       return false;
     }
+    // 200 means the sidecar accepted the request; the verdict is `data`. Any
+    // other code is an infrastructure problem, not a wrong answer.
     const int code = ParseJsonInt(body, "code", 0);
-    if (code != 0) {
-      *ok = false;
-      return true;
+    if (code != kCaptchaEnvelopeOk) {
+      if (error) {
+        *error = "captcha_unavailable";
+      }
+      return false;
     }
     std::string verdict;
     if (!FindJsonField(body, "data", &verdict, nullptr)) {
@@ -956,6 +1083,8 @@ std::optional<CaptchaService::Challenge> CaptchaService::CreateChallenge(
   challenge.image_height = data.image_height;
   challenge.tile_width = data.tile_width;
   challenge.tile_height = data.tile_height;
+  challenge.display_x = data.display_x;
+  challenge.display_y = data.display_y;
   challenge.ttl_seconds = config_.challenge_ttl_seconds;
   return challenge;
 }
@@ -971,6 +1100,15 @@ CaptchaService::VerifyResult CaptchaService::Verify(
   if (!ValidTokenShape(challenge_id, kTokenLength) || value.empty() ||
       value.size() > 64) {
     result.error = "challenge_not_found";
+    result.count_failure = true;
+    return result;
+  }
+  // Reject an unparseable answer before consuming the challenge state, so the
+  // sidecar never sees junk and the client gets a specific error back.
+  int answer_x = 0;
+  int answer_y = 0;
+  if (!ParseSlideAnswer(value, &answer_x, &answer_y)) {
+    result.error = "challenge_mismatch";
     result.count_failure = true;
     return result;
   }
@@ -1080,6 +1218,8 @@ std::unique_ptr<CaptchaBackend> MakeFakeCaptchaBackend(
       data->image_height = 200;
       data->tile_width = 60;
       data->tile_height = 60;
+      data->display_x = 0;
+      data->display_y = 0;
       (void)builder;
       (void)error;
       return true;
@@ -1090,7 +1230,7 @@ std::unique_ptr<CaptchaBackend> MakeFakeCaptchaBackend(
       (void)captcha_key;
       (void)error;
       if (ok) {
-        *ok = value == "correct";
+        *ok = value == "120,40";
       }
       return true;
     }

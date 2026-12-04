@@ -97,7 +97,7 @@ struct Harness {
     const auto challenge = captcha->CreateChallenge(source, &error);
     if (!challenge.has_value()) return std::string();
     const auto result =
-        captcha->Verify(challenge->challenge_id, "correct", source);
+        captcha->Verify(challenge->challenge_id, "120,40", source);
     return result.ok ? result.ticket : std::string();
   }
 };
