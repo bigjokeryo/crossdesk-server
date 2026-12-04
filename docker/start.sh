@@ -11,6 +11,13 @@ CROSSDESK_SERVER_PORT=${CROSSDESK_SERVER_PORT:-9090}
 #   CROSSDESK_AUTH_CODE_ENABLED (1/true/on) and CROSSDESK_AUTH_CODE
 # Both are inherited by the server process; enabling with an empty/invalid
 # code aborts startup. Clients must send a matching "server_auth_code" field.
+# Optional TLS material by path:
+#   CROSSDESK_TLS_CERT_PATH and CROSSDESK_TLS_KEY_PATH
+# When set, the server serves exactly those files and the self-signed fallback
+# below only fills them in if they are absent. Leave them unset to keep the
+# historical /var/lib/crossdesk/certs/api.crossdesk.cn_* names.
+# Optional slide captcha sidecar:
+#   CROSSDESK_CAPTCHA_ADDR (host:port, empty disables the gate)
 
 is_uint() {
   [[ "$1" =~ ^[0-9]+$ ]]
@@ -35,8 +42,10 @@ done
 CERT_DIR="/var/lib/crossdesk/certs"
 DB_DIR="/var/lib/crossdesk/db"
 LOG_DIR="/var/log/crossdesk"
-CERT_KEY="$CERT_DIR/api.crossdesk.cn.key"
-CERT_BUNDLE="$CERT_DIR/api.crossdesk.cn_bundle.crt"
+CROSSDESK_TLS_CERT_PATH=${CROSSDESK_TLS_CERT_PATH:-"$CERT_DIR/api.crossdesk.cn_bundle.crt"}
+CROSSDESK_TLS_KEY_PATH=${CROSSDESK_TLS_KEY_PATH:-"$CERT_DIR/api.crossdesk.cn.key"}
+CERT_KEY="$CROSSDESK_TLS_KEY_PATH"
+CERT_BUNDLE="$CROSSDESK_TLS_CERT_PATH"
 CERT_ROOT="$CERT_DIR/api.crossdesk.cn_root.crt"
 
 mkdir -p "$CERT_DIR" "$DB_DIR" "$LOG_DIR"
@@ -50,18 +59,33 @@ mkdir -p "$LOG_DIR/coturn"
 chown 65534:65534 "$LOG_DIR/coturn"
 chmod 750 "$LOG_DIR/coturn"
 
+# A Lucky-managed directory is mounted read-only, so only attempt generation
+# when the configured paths actually live outside it (i.e. the fallback case).
 if [ ! -f "$CERT_KEY" ] || [ ! -f "$CERT_BUNDLE" ]; then
-  echo "Certificate files not found, generating certificates..."
-  
-  # Run generate_certs.sh with EXTERNAL_IP and output directory
-  bash /docker/generate_certs.sh "$EXTERNAL_IP" "$CERT_DIR"
-  
-  # Verify certificates were generated
-  if [ ! -f "$CERT_KEY" ] || [ ! -f "$CERT_BUNDLE" ] || [ ! -f "$CERT_ROOT" ]; then
-    echo "Error: Failed to generate certificate files"
+  GENERATE_DIR="$(dirname "$CERT_BUNDLE")"
+  if [ ! -w "$GENERATE_DIR" ]; then
+    echo "Error: TLS certificate or key missing under a read-only mount."
+    echo "  cert: $CERT_BUNDLE"
+    echo "  key:  $CERT_KEY"
+    echo "Point CROSSDESK_TLS_CERT_PATH/CROSSDESK_TLS_KEY_PATH at the files the"
+    echo "ACME client publishes, or leave them unset to self-generate."
     exit 1
   fi
-  
+  echo "Certificate files not found, generating certificates..."
+  # generate_certs.sh writes the historical api.crossdesk.cn_* names, so only
+  # use it when the configured bundle keeps that basename.
+  bash /docker/generate_certs.sh "$EXTERNAL_IP" "$GENERATE_DIR"
+
+  if [ ! -f "$CERT_KEY" ] || [ ! -f "$CERT_BUNDLE" ]; then
+    if [ "$CERT_BUNDLE" = "$CERT_DIR/api.crossdesk.cn_bundle.crt" ] && \
+       [ -f "$CERT_ROOT" ]; then
+      :
+    else
+      echo "Error: Failed to generate certificate files"
+      exit 1
+    fi
+  fi
+
   echo "Certificates generated successfully"
 else
   echo "Certificate files found, skipping generation"
@@ -69,8 +93,9 @@ fi
 
 # start crossdesk-server as main foreground process
 echo "Starting crossdesk-server..."
-echo "Certificate directory: $CERT_DIR"
-echo "Certificate files:"
-ls -la "$CERT_DIR" || echo "Warning: Cannot list certificate directory"
+echo "Server port: $CROSSDESK_SERVER_PORT"
+echo "TLS certificate: $CERT_BUNDLE"
+echo "TLS private key: $CERT_KEY"
+echo "Captcha endpoint: ${CROSSDESK_CAPTCHA_ADDR:-disabled}"
 
 exec ./crossdesk-server/crossdesk_server ${CROSSDESK_SERVER_PORT}

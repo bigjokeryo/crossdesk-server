@@ -1,0 +1,12 @@
+{
+  "http_port": "8080",
+  "grpc_port": "50051",
+  "cache_type": "memory",
+  "cache_ttl": 1800,
+  "cache_key_prefix": "GO_CAPTCHA_DATA:",
+  "rate_limit_qps": 1000,
+  "rate_limit_burst": 1000,
+  "enable_cors": false,
+  "log_level": "info",
+  "api_keys": []
+}

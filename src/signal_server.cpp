@@ -113,6 +113,28 @@ bool IsCaptchaRoute(const std::string& resource) {
          resource == "/api/captcha/verify";
 }
 
+std::string EnvPath(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return std::string();
+  std::string path(value);
+  while (!path.empty() && (path.back() == '\n' || path.back() == '\r' ||
+                           path.back() == ' ' || path.back() == '\t'))
+    path.pop_back();
+  return path;
+}
+
+// Resolution order: explicit constructor argument, then the environment, then
+// the historical certs_dir/<basename> layout. This keeps existing deployments
+// byte-identical while letting an ACME client publish any path or filename.
+std::string ResolveTlsPath(std::string explicit_path, const char* env_name,
+                           const std::string& certs_dir,
+                           const char* fallback_name) {
+  if (!explicit_path.empty()) return explicit_path;
+  std::string from_env = EnvPath(env_name);
+  if (!from_env.empty()) return from_env;
+  return certs_dir + "/" + fallback_name;
+}
+
 void SetAdminResponse(server::connection_ptr con,
                       const AdminHttpResponse& response) {
   con->set_status(
@@ -162,12 +184,12 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
                            std::string db_path, std::string tls_cert_path,
                            std::string tls_key_path)
     : port_(port), certs_dir_(std::move(certs_dir)),
-      tls_cert_path_(tls_cert_path.empty()
-                         ? certs_dir_ + "/api.crossdesk.cn_bundle.crt"
-                         : std::move(tls_cert_path)),
-      tls_key_path_(tls_key_path.empty()
-                        ? certs_dir_ + "/api.crossdesk.cn.key"
-                        : std::move(tls_key_path)),
+      tls_cert_path_(ResolveTlsPath(std::move(tls_cert_path),
+                                    "CROSSDESK_TLS_CERT_PATH", certs_dir_,
+                                    "api.crossdesk.cn_bundle.crt")),
+      tls_key_path_(ResolveTlsPath(std::move(tls_key_path),
+                                   "CROSSDESK_TLS_KEY_PATH", certs_dir_,
+                                   "api.crossdesk.cn.key")),
       announcement_interval_ms_(
           EnvMillis("CROSSDESK_ANNOUNCEMENT_INTERVAL_MS", 250, 10, 60000)),
       tls_reload_interval_ms_(

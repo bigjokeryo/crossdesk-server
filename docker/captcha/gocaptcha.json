@@ -1,0 +1,41 @@
+{
+  "click_config_maps": {
+    "click-default-ch": {
+      "image_size": { "width": 300, "height": 220 },
+      "range_graph_size": { "min": 26, "max": 30 },
+      "range_graph_angles": [{ "min": 10, "max": 20 }],
+      "generate_graph_number": 2,
+      "enable_graph_horizontal_random": true,
+      "enable_graph_vertical_random": false,
+      "range_dead_zone_directions": ["bottom", "right"]
+    }
+  },
+  "click_shape_config_maps": {
+    "click-shape-default": {
+      "image_size": { "width": 300, "height": 220 },
+      "range_graph_size": { "min": 26, "max": 30 }
+    }
+  },
+  "slide_config_maps": {
+    "slide-default": {
+      "master_image_size": { "width": 300, "height": 200 },
+      "thumb_image_size": { "width": 60, "height": 60 },
+      "range_graph_size": { "min": 60, "max": 70 },
+      "range_graph_angles": [{ "min": 20, "max": 35 }],
+      "generate_graph_number": 1,
+      "enable_graph_vertical_random": false,
+      "range_dead_zone_directions": ["left", "right"]
+    }
+  },
+  "drag_config_maps": {
+    "drag-default": {
+      "image_size": { "width": 300, "height": 200 },
+      "range_graph_size": { "min": 60, "max": 70 }
+    }
+  },
+  "rotate_config_maps": {
+    "rotate-default": {
+      "image_size": { "width": 300, "height": 200 }
+    }
+  }
+}
