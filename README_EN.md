@@ -9,7 +9,7 @@ Device registration, presence, remote-session signaling, and temporary TURN cred
 [![Docker Pulls](https://img.shields.io/docker/pulls/crossdesk/crossdesk-server)](https://hub.docker.com/r/crossdesk/crossdesk-server)
 [![License: LGPL v3](https://img.shields.io/badge/license-LGPL--3.0-blue)](LICENSE)
 
-[Deployment](#run-services) · [Client setup](#clients) · [Admin dashboard](#admin) · [Status API](#stats) · [Maintenance](#operations) · [Build](#build)
+[Deployment](#run-services) · [Client setup](#clients) · [Accounts and the captcha](#account) · [Admin dashboard](#admin) · [Status API](#stats) · [Maintenance](#operations) · [Build](#build)
 
 ## Components and capabilities
 
@@ -17,8 +17,9 @@ Device registration, presence, remote-session signaling, and temporary TURN cred
 | --- | --- |
 | CrossDesk Server | WSS signaling, device identities and password verification, presence, session coordination, and temporary TURN credentials |
 | Coturn | Relays media and data when clients cannot connect directly; runs in a separate container |
-| SQLite | Stores device records, presence, and active session information |
-| Web admin dashboard | Online/daily activity metrics, client/session management, device-data queries, export, and cleanup |
+| go-captcha-service | Generates the slide puzzle and checks the drag offset; runs in a separate container, bound to loopback |
+| SQLite | Stores devices, accounts, contacts, login audit, presence, and active sessions |
+| Web admin dashboard | Online/daily activity metrics, client/session management, account and device management, device-data queries, export, and cleanup |
 
 Clients try P2P connections and use TURN when needed. The current [Compose deployment](compose.yaml) and [CI](.github/workflows/build.yml) target **Linux amd64 / arm64**. Release images use Ubuntu 22.04 as their runtime environment.
 
@@ -61,11 +62,25 @@ The first start creates certificates and a database. Then complete **certificate
 
 ## Certificates and clients
 
-The generated certificate covers only `EXTERNAL_IP`. Import your deployment's root certificate from `${CROSSDESK_DATA_DIR}/certs/api.crossdesk.cn_root.crt` into each client's trust store. For a custom domain, supply a matching certificate chain and key. Changing the IP in `.env` does not regenerate existing certificates.
+For production, use a domain certificate issued by Lucky or another ACME client: point `LUCKY_CERT_DIR` at its output directory and set `CROSSDESK_TLS_CERT_PATH` / `CROSSDESK_TLS_KEY_PATH` to the **container** paths of the chain and key (`CROSSDESK_TLS_CERT_FILE` / `CROSSDESK_TLS_KEY_FILE` carry the two basenames for Coturn). The server re-checks the files every 60 seconds (`CROSSDESK_TLS_RELOAD_INTERVAL_MS`) and **hot-reloads a renewal without a restart**; a certificate whose `notAfter` predates the loaded one is refused and the old one stays active. With an ACME certificate, clients need no root import.
+
+Without ACME, the generated certificate covers only `EXTERNAL_IP`. Import your deployment's root certificate from `${CROSSDESK_DATA_DIR}/certs/api.crossdesk.cn_root.crt` into each client's trust store. For a custom domain, supply a matching certificate chain and key. Changing the IP in `.env` does not regenerate existing certificates.
 
 In the desktop client, open **Settings → General → Self-Hosted Config**, enter the host and signaling port, confirm, enable the checkbox, and **Save**. Both peers must use the same server. TURN endpoints are supplied by the server. For Web, configure the WSS endpoint and browser certificate trust using the [Web guide](https://github.com/kunkundi/crossdesk-web-client/blob/HEAD/docs/DEPLOYMENT_EN.md#configuration).
 
-[Certificate files, trust commands, and platform setup](docs/DEPLOYMENT_EN.md#clients)
+[Certificate files, the ACME flow, trust commands, and platform setup](docs/DEPLOYMENT_EN.md#clients)
+
+<a id="account"></a>
+
+### Accounts, same-account passwordless control and the captcha
+
+Once an account exists (see **Accounts** at `/admin/accounts`), the account gate turns on: two devices logged into the same account are mutually trusted, so **their remote-control sessions skip the connection password**; different accounts still require it.
+
+The first device login (or one after an account switch, a device-key change, or ticket expiry) answers `captcha_required`. The client fetches a slide puzzle from `/api/captcha/challenge` on the same port, POSTs the horizontal offset to `/api/captcha/verify` for a single-use ticket, then repeats `login` with `captcha_ticket`; success returns a 90-day (`CROSSDESK_DEVICE_TICKET_DAYS`) device ticket that skips the puzzle from then on. Puzzle and password failures share one limiter (20 source / 5 target per 900 seconds, backoff from 60 seconds up to 4 hours); the admin **Risk controls** page shows current locks and can clear them.
+
+To disable the puzzle on a trusted LAN, leave `CROSSDESK_CAPTCHA_ADDR` **empty** and recreate the signaling container. **This release has no old-client compatibility**, so server and clients must ship in the same version.
+
+[Full details](docs/DEPLOYMENT_EN.md#account)
 
 ### Server-wide connection authorization code
 
@@ -81,7 +96,11 @@ Set **both** `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env`, recreate the conta
 | --- | --- |
 | Overview | Online PC/mobile/Web clients, daily active controllers, active sessions, filtering, and session disconnection |
 | Data management | Exact-device queries, JSON summary export, and cleanup with password confirmation |
+| Risk controls | Password and puzzle failures that triggered limits, plus manual lock/unlock |
+| Accounts | Create/delete accounts, reset or reveal account passwords, and inspect an account's devices |
 | About | Server version, license, and project links |
+
+Console login itself requires the slide puzzle first; login records are queryable through `GET /api/admin/login-audit` (filtered by account, device, and event) and retained for `CROSSDESK_LOG_RETENTION_DAYS` days.
 
 See the [admin guide](docs/ADMIN_EN.md) for metric definitions, recovery behavior, authentication limits, and data-operation scope. Disconnecting a session leaves its devices online.
 

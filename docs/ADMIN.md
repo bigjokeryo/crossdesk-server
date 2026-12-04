@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md) · [English](ADMIN_EN.md)
 
-[启用后台](#admin) · [设备风控](#设备风控) · [日活统计](#控制端日活口径) · [刷新与登录](#刷新与登录) · [设备数据请求](#管理员处理设备数据请求)
+[启用后台](#admin) · [设备风控](#设备风控) · [账号管理](#账号管理) · [日活统计](#控制端日活口径) · [刷新与登录](#刷新与登录) · [设备数据请求](#管理员处理设备数据请求)
 
 <a id="admin"></a>
 
@@ -10,7 +10,7 @@
 
 在 `.env` 中同时设置 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD`，然后重新执行 `sudo docker compose up -d --no-build`。只设置其中一项不会启用后台。浏览器访问 **`https://服务器地址:9099/admin`**，信任证书后使用该账户登录。
 
-顶部导航中，**运行概览**（`/admin/overview`）查看指标、客户端及活动会话；**数据管理**（`/admin/data`）查询、导出和清理设备记录；**风控管理**（`/admin/risk`）管理密码认证限制；**关于**（`/admin/about`）查看服务端版本、项目简介、许可证和项目链接。各页面支持直接访问、刷新和浏览器前进／后退，未登录时先显示登录页，登录后进入原目标页面。`/admin` 仍默认显示运行概览。
+顶部导航中，**运行概览**（`/admin/overview`）查看指标、客户端及活动会话；**数据管理**（`/admin/data`）查询、导出和清理设备记录；**风控管理**（`/admin/risk`）管理密码认证限制；**账号管理**（`/admin/accounts`）创建账号、重置或查看账号密码；**关于**（`/admin/about`）查看服务端版本、项目简介、许可证和项目链接。各页面支持直接访问、刷新和浏览器前进／后退，未登录时先显示登录页，登录后进入原目标页面。`/admin` 仍默认显示运行概览。
 
 | 区域 / 入口 | 操作 |
 | --- | --- |
@@ -42,6 +42,31 @@
 
 未升级的客户端仍受共享来源 IP 限制，同一 NAT 下可能相互影响。新版已验证控制端使用独立失败预算及认证队列来源额度；显式 IP 规则和全局资源上限仍然适用。移除目标总计数后，分布式、多身份猜测需结合注册限速和来源处置防护。
 
+拼图验证码的失败与密码失败**共用同一套预算**：`Operation::DeviceLogin` 的计数器、阈值和退避完全相同，因此本页“失败次数”同时包含密码错误和拼图错误，`operations` 列出现 `device_login` 即说明两类失败都已计入，不存在“拼图可以无限试”的缺口。来源键优先使用已完成设备密钥验证的设备 ID，未验证时回退来源 IP。管理员密码复核失败（数据管理页的二次确认）使用独立额度，不进入本页统计。
+
+<a id="账号管理"></a>
+
+### 账号管理
+
+打开 **账号管理**（`/admin/accounts`），可以创建账号、重置密码、删除账号，并在复核管理员密码后**查看账号的当前密码**（仅当该账号在启用此功能后由后台或客户端设置过密码时可用，否则回 `password_unavailable`）。
+
+账号是服务端账号闸门的开关：**至少存在一个账号后，设备登录就需要先过拼图**，且两台登录同一账号的设备之间远控不再校验连接密码。删除账号会让绑定该账号的设备失去成员关系；它们仍能登录，但下次登录要重新走账号与拼图流程。删除账号不影响设备本身、历史审计和已产生的在线状态。
+
+设备视角的成员与通讯录关系由服务端维护：`BindAccountDevice` 时写入 `member` 行，一次远控会话建立时给双方各写一条 `visited` 行（只增不降级为 `visited`），设备被删除时由触发器级联清理。`visited` 行按 `CROSSDESK_LOG_RETENTION_DAYS` 到期清理，`member` 行随账号绑定关系存在。
+
+接口如下，全部要求有效管理会话，POST/DELETE 还需 JSON 与 `X-CrossDesk-CSRF`：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/admin/accounts` | 账号列表，含设备数与 `password_revealable` |
+| `POST /api/admin/accounts` | `{"username","password"}` 创建账号；重名回 `409 account_exists` |
+| `POST /api/admin/accounts/<name>/password` | 重置账号密码 |
+| `POST /api/admin/accounts/<name>/password/reveal` | 复核管理员密码后返回明文密码；`404 account_not_found` / `409 password_unavailable` / `503` |
+| `DELETE /api/admin/accounts/<name>` | 删除账号 |
+| `GET /api/admin/login-audit` | 登录审计：`account`、`device`、`event`、`limit`（默认 50，上限 200）、`offset`；返回 `items` 与 `total` |
+
+审计事件白名单为 `login_ok`、`login_fail`、`locked`、`captcha_ok`、`captcha_fail`、`device_bound`、`device_revoked`、`password_changed`、`ticket_issued`、`ticket_rejected`，保留 `CROSSDESK_LOG_RETENTION_DAYS`（默认 185）天。设备侧的账号管理消息（`update_contact`、`contacts_sync`、`list_devices`、`revoke_device`、`change_account_password`）走信令，不经过后台接口；改账号密码成功后，该账号的其它设备会被解绑、清空登录公钥并删除免拼图票据与重连票据。
+
 ### 控制端日活口径
 
 控制端日活按**北京时间（UTC+8）的自然日**划分，每日 00:00 开始新一天，与部署机器的时区无关。成功加入远控会话即计入：电脑和移动端按设备 ID 去重（`C-` 控制端身份归并到原设备），Web 和 CLI 分别按临时 `web-*`、`cli-*` ID 去重，取得新 ID 后可再次计入。仅登录、在线或认证失败不计入；日活是客户端数量，不等同于独立用户人数，也不代表已确认建立媒体传输。
@@ -61,6 +86,8 @@ CLI 使用临时 `cli-xxxxxxxxx` ID，仅可作为控制方；后台单独统计
 运行概览可见时每 5 秒刷新数据，时长每秒更新显示；数据管理和关于页不轮询设备及会话列表。管理登录会话保存在内存中，默认有效期 8 小时；服务重启后需要重新登录。后台使用 HTTPS 登录 Cookie。
 
 后台登录在 15 分钟内同一来源 IP 失败 5 次，或所有来源合计失败 20 次后，从达到阈值起冷却 15 分钟。错误用户名与错误密码共用失败额度；更换用户名、Cookie 或连接不会重置计数，成功登录也不清除尚未过期的失败记录。冷却期间不再验证凭据或发放会话 Cookie，接口返回 `429 too_many_login_attempts`、`Retry-After` 响应头和 JSON 的 `retry_after` 秒数，页面显示等待时间；被拒请求不延长冷却，已有管理会话继续有效。
+
+后台登录本身也需要先过拼图：页面会自动请求 `/api/captcha/challenge` 与 `/api/captcha/verify` 取得一次性票据，再带 `captcha_ticket` 调 `/api/admin/login`。缺票或票据无效回 `400 captcha_required`（不消耗登录失败额度）；把 `CROSSDESK_CAPTCHA_ADDR` 留空即可关闭服务端拼图闸门，后台登录随之恢复为仅密码。拼图票据一次性、5 分钟过期并绑定来源 IP 段，反向代理后必须让服务端看到真实客户端地址。
 
 来源使用 TCP 对端 IP，不信任 `X-Forwarded-For` 或请求体中的来源字段；同一 NAT／反向代理后的用户共享来源额度。后台限流与设备密码限流相互独立，计数保存在服务进程内，重启后清空；多实例部署需在可信网关或共享存储中补充统一限流。
 

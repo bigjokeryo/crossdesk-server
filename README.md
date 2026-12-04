@@ -9,7 +9,7 @@
 [![Docker Pulls](https://img.shields.io/docker/pulls/crossdesk/crossdesk-server)](https://hub.docker.com/r/crossdesk/crossdesk-server)
 [![License: LGPL v3](https://img.shields.io/badge/license-LGPL--3.0-blue)](LICENSE)
 
-[部署服务](#运行服务) · [连接客户端](#clients) · [管理后台](#admin) · [状态接口](#stats) · [维护与排查](#operations) · [源码构建](#build)
+[部署服务](#运行服务) · [连接客户端](#clients) · [账号与拼图](#account) · [管理后台](#admin) · [状态接口](#stats) · [维护与排查](#operations) · [源码构建](#build)
 
 ## 组件与能力
 
@@ -17,8 +17,9 @@
 | --- | --- |
 | CrossDesk Server | WSS 信令、设备身份与密码验证、在线状态、会话协调、临时 TURN 凭据 |
 | Coturn | 在客户端无法直连时中继媒体与数据；由独立容器运行 |
-| SQLite | 保存设备记录、在线状态及活动会话信息 |
-| Web 管理后台 | 在线与日活指标、客户端与会话管理，设备数据查询 / 导出 / 清理 |
+| go-captcha-service | 生成缺口拼图并校验滑动偏移；由独立容器运行，只监听回环 |
+| SQLite | 保存设备记录、账号、通讯录、登录审计、在线状态及活动会话信息 |
+| Web 管理后台 | 在线与日活指标、客户端与会话管理，账号与设备管理，设备数据查询 / 导出 / 清理 |
 
 客户端优先尝试 P2P 直连，必要时通过 TURN 中继。当前 [Compose](compose.yaml) 和 [CI](.github/workflows/build.yml) 面向 **Linux amd64 / arm64**；发布镜像以 Ubuntu 22.04 为运行环境。
 
@@ -62,11 +63,25 @@ sudo docker compose ps
 
 ## 证书与客户端
 
-自动生成的证书只覆盖 `EXTERNAL_IP`。将本次部署的 `${CROSSDESK_DATA_DIR}/certs/api.crossdesk.cn_root.crt` 导入各客户端信任库；使用域名时需提供匹配的证书链和私钥。修改 `.env` 的 IP 不会重新生成已有证书。
+生产环境建议直接用 Lucky 等 ACME 客户端签发的域名证书：把 `LUCKY_CERT_DIR` 指向它的输出目录，再用 `CROSSDESK_TLS_CERT_PATH` / `CROSSDESK_TLS_KEY_PATH` 指定**容器内**的证书链与私钥绝对路径（`CROSSDESK_TLS_CERT_FILE` / `CROSSDESK_TLS_KEY_FILE` 给 Coturn 用，填这两个文件的名字）。服务端每 60 秒（`CROSSDESK_TLS_RELOAD_INTERVAL_MS`）检查一次文件，续期后**自动热加载，无需重启容器**；新证书过期时间早于当前已加载的证书时拒绝加载并保留旧证书。使用 ACME 证书时客户端无需导入根证书。
+
+不接 ACME 时，自动生成的证书只覆盖 `EXTERNAL_IP`。将本次部署的 `${CROSSDESK_DATA_DIR}/certs/api.crossdesk.cn_root.crt` 导入各客户端信任库；使用域名时需提供匹配的证书链和私钥。修改 `.env` 的 IP 不会重新生成已有证书。
 
 桌面端打开 **设置 → 常规 → 自建服务配置**，填写主机和信令端口，确认返回后勾选启用并**保存**；两端必须使用同一服务器，TURN 地址由服务端下发。Web 的 WSS 地址与浏览器证书信任见 [Web 部署指南](https://github.com/kunkundi/crossdesk-web-client/blob/HEAD/docs/DEPLOYMENT.md#configuration)。
 
-[证书文件、各系统信任命令与客户端配置](docs/DEPLOYMENT.md#clients)
+[证书文件、ACME 接入、各系统信任命令与客户端配置](docs/DEPLOYMENT.md#clients)
+
+<a id="account"></a>
+
+### 账号、同账号免密与拼图验证码
+
+在后台 **账号管理**（`/admin/accounts`）建好账号后，服务端启用账号闸门：两台设备登录同一账号即视为已认证，**它们之间远控不再校验连接密码**；不同账号仍需密码。
+
+设备登录首次（或换账号、换设备密钥、票据过期）会返回 `captcha_required`，客户端先请求同端口上的 `/api/captcha/challenge` 拿缺口拼图、把用户横向拖动的偏移 POST 到 `/api/captcha/verify` 换一次性票据，再带 `captcha_ticket` 重发登录；通过后拿到 90 天（`CROSSDESK_DEVICE_TICKET_DAYS`）的设备票据，此后免拼图。拼图失败与密码失败共用同一套限流（来源 20 次 / 目标 5 次 / 900 秒，退避 60 秒起最长 4 小时），锁定状态在后台**风控管理**页可查、可手动解除。
+
+想在内网关掉拼图，把 `.env` 的 `CROSSDESK_CAPTCHA_ADDR` **留空**并重建信令容器即可。**本版不做旧客户端兼容**，服务端与客户端需同版本发布。
+
+[完整说明](docs/DEPLOYMENT.md#account)
 
 ### 服务端连接授权码
 
@@ -82,7 +97,11 @@ sudo docker compose ps
 | --- | --- |
 | 运行概览 | 电脑 / 移动端 / Web 在线数、控制端日活、活动会话、筛选与断开会话 |
 | 数据管理 | 精确查询设备、导出 JSON 摘要、复核管理员密码后清理数据 |
+| 风控管理 | 查看密码与拼图失败引发的限制，手动加锁 / 解除 |
+| 账号管理 | 创建 / 删除账号、重置或查看账号密码，查看账号下的设备 |
 | 关于 | 服务端版本、许可证和项目链接 |
+
+后台登录本身也需要先通过拼图；登录记录可用 `GET /api/admin/login-audit`（按账号、设备、事件过滤）查询，保留 `CROSSDESK_LOG_RETENTION_DAYS` 天。
 
 统计口径、恢复逻辑、登录限制和数据操作范围见 [后台管理指南](docs/ADMIN.md)。断开远控会话不会让设备本身离线。
 
