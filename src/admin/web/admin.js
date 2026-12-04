@@ -415,8 +415,6 @@
     const captchaMaster = document.getElementById('captcha-master');
     const captchaTile = document.getElementById('captcha-tile');
     const captchaStage = document.getElementById('captcha-stage');
-    const captchaTrack = document.getElementById('captcha-track');
-    const captchaMarker = document.getElementById('captcha-marker');
     let captchaChallenge = null;
     let captchaTicket = '';
     let captchaSerial = 0;
@@ -425,6 +423,7 @@
     let captchaDragStartX = 0;
     let captchaDragOriginX = 0;
     let captchaTileX = 0;
+    let captchaMinX = 0;
 
     function captchaReset() {
       ++captchaSerial;
@@ -435,26 +434,28 @@
       captchaPanel.classList.add('hidden');
       captchaMaster.removeAttribute('src');
       captchaTile.removeAttribute('src');
-      captchaMarker.classList.add('hidden');
       setMessage('captcha-error', '');
-      setMessage('captcha-hint', 'Drag the piece until it lines up with the gap.');
+      setMessage('captcha-hint', 'Drag the piece into the gap.');
     }
 
-    // The piece rides its own track under the master image instead of on top of
-    // it. Overlaying it would let the start position sit right next to the gap --
-    // and overlap it outright, since the sidecar puts the gap anywhere from the
-    // right third of the image leftwards while the piece is 60-70px wide. On a
-    // separate track the piece can never cover the answer, and the marker shows
-    // where the piece currently lines up on the master.
+    // The piece is parked on a shelf to the LEFT of the master image, level with
+    // the gap, and is dragged rightwards into it. Drawing it inside the master
+    // would let the start position overlap the gap -- the sidecar puts the gap
+    // anywhere from x≈37 rightwards while the piece is 60-70px wide -- and the
+    // library exposes no option for the start position. The shelf keeps the
+    // familiar "drag the piece into the hole" gesture and never hides the gap.
     function captchaPlaceTile(x) {
       const challenge = captchaChallenge;
       if (!challenge) return;
       const limit = Math.max(0, challenge.image_width - challenge.tile_width);
-      captchaTileX = Math.min(Math.max(Math.round(x), 0), limit);
-      captchaTile.style.left = `${captchaTileX}px`;
+      captchaTileX = Math.min(Math.max(Math.round(x), captchaMinX), limit);
+      // The master starts one piece-width into the stage, so shifting by that
+      // much puts a negative coordinate on the shelf instead of over the image.
+      captchaTile.style.left = `${captchaTileX - captchaMinX}px`;
+      captchaTile.style.top = `${challenge.display_y}px`;
       captchaTile.setAttribute('aria-valuenow', String(captchaTileX));
+      captchaTile.setAttribute('aria-valuemin', String(captchaMinX));
       captchaTile.setAttribute('aria-valuemax', String(limit));
-      captchaMarker.style.left = `${captchaTileX + Math.round(challenge.tile_width / 2)}px`;
     }
 
     async function captchaLoad() {
@@ -494,21 +495,21 @@
         return;
       }
       captchaChallenge = challenge;
-      captchaStage.style.width = `${challenge.image_width}px`;
+      // The shelf reserves room for the widest piece to the left of the master,
+      // so the piece starts fully visible and the master keeps its own width.
+      captchaMinX = -challenge.tile_width;
+      captchaStage.style.width = `${challenge.image_width - captchaMinX}px`;
       captchaStage.style.height = `${challenge.image_height}px`;
+      captchaStage.style.paddingLeft = `${-captchaMinX}px`;
       captchaMaster.width = challenge.image_width;
       captchaMaster.height = challenge.image_height;
       captchaMaster.src = `data:image/jpeg;base64,${challenge.master_image}`;
-      captchaTrack.style.width = `${challenge.image_width}px`;
-      captchaTrack.style.height = `${challenge.tile_height}px`;
-      captchaMarker.style.height = `${challenge.image_height}px`;
       captchaTile.width = challenge.tile_width;
       captchaTile.height = challenge.tile_height;
       captchaTile.src = `data:image/png;base64,${challenge.tile_image}`;
-      captchaPlaceTile(0);
-      captchaMarker.classList.remove('hidden');
+      captchaPlaceTile(captchaMinX);
       captchaPanel.classList.remove('hidden');
-      setMessage('captcha-hint', 'Drag the piece until it lines up with the gap.');
+      setMessage('captcha-hint', 'Drag the piece into the gap.');
     }
 
     async function captchaVerify() {
@@ -1459,7 +1460,7 @@
       'Slide verification': '滑动验证',
       'New puzzle': '换一张',
       'Puzzle piece': '拼图滑块',
-      'Drag the piece until it lines up with the gap.': '拖动下方拼图块，直到虚线标记对准缺口。',
+      'Drag the piece into the gap.': '拖动拼图块到缺口处。',
       'Checking…': '正在校验…',
       'Verified.': '校验通过。',
       'Verification service unavailable.': '验证服务暂不可用。',
