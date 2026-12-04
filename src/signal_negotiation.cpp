@@ -1485,8 +1485,9 @@ bool SignalNegotiation::query_user_id_list(websocketpp::connection_hdl hdl,
     send_msg_(hdl, message);
   };
   // 同账号设备免密：控制器与目标设备绑定同一账号时跳过目标密码校验。
-  if (password.empty() &&
-      SameAccountControl(transmission_manager_->GetUserId(hdl),
+  // 同一账号是信任根，因此这里不看 password 是否为空：客户端即使带了密码
+  // （例如用户上次输入的旧密码）也不会被拒绝，服务端根本不校验它。
+  if (SameAccountControl(transmission_manager_->GetUserId(hdl),
                          transmission_id)) {
     on_verified();
     return true;
@@ -1607,7 +1608,8 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
     send_msg_(host_hdl, message);
   };
   // 同账号设备免密：控制器与目标设备绑定同一账号时跳过目标密码校验。
-  if (password.empty() && SameAccountControl(user_id, transmission_id)) {
+  // 账号即信任根，密码在此完全不被读取，也不再要求为空。
+  if (SameAccountControl(user_id, transmission_id)) {
     on_verified();
     return true;
   }
