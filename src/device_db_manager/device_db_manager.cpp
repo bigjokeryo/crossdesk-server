@@ -1108,11 +1108,18 @@ bool DeviceDBManager::RemoveDevice(const std::string& device_id) {
   sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
   bool success = (sqlite3_step(stmt) == SQLITE_DONE);
   sqlite3_finalize(stmt);
-  // Drop any account binding together with the device.
+  // Drop any account binding together with the device. The devices trigger also
+  // clears contacts and tickets, but the binding lives in another table, so it
+  // is removed explicitly here with a bound statement.
   if (success) {
-    sqlite3_exec(db_,
-                 "DELETE FROM account_devices WHERE device_id = ?;",
-                 nullptr, nullptr, nullptr);
+    sqlite3_stmt* unbind = nullptr;
+    if (sqlite3_prepare_v2(db_,
+                           "DELETE FROM account_devices WHERE device_id = ?;",
+                           -1, &unbind, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(unbind, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_step(unbind);
+      sqlite3_finalize(unbind);
+    }
   }
   return success;
 }
@@ -2611,9 +2618,27 @@ bool DeviceDBManager::BindAccountDevice(const std::string& device_id,
       sqlite3_finalize(insert);
     }
   }
+  // Every account device is by definition part of the account's address book.
+  // Keeping the member row here makes the book correct even for devices bound
+  // before the book existed, and it never demotes an existing row.
+  sqlite3_stmt* contact = nullptr;
+  if (ok &&
+      sqlite3_prepare_v2(
+          db_,
+          "INSERT INTO account_contacts(account_username,device_id,relation,"
+          "first_seen_at,last_connected_at,alias,group_name) "
+          "VALUES (?,?,'member',?,0,'','') "
+          "ON CONFLICT(account_username,device_id) DO UPDATE SET "
+          "relation='member';",
+          -1, &contact, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(contact, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(contact, 2, device_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(contact, 3, NowSeconds());
+    ok = sqlite3_step(contact) == SQLITE_DONE;
+    sqlite3_finalize(contact);
+  }
+
   if (!ok) {
-    LOG_ERROR("Failed to bind device {} to account {}: {}", device_id,
-              username, SqliteExecError(db_, sqlite3_errmsg(db_)));
     sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     return false;
   }
@@ -2630,7 +2655,14 @@ bool DeviceDBManager::UnbindAccountDevice(const std::string& device_id) {
   if (db_ == nullptr || device_id.empty()) {
     return false;
   }
-  return sqlite3_exec(db_,
-                      "DELETE FROM account_devices WHERE device_id = ?;",
-                      nullptr, nullptr, nullptr) == SQLITE_OK;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "DELETE FROM account_devices WHERE device_id = ?;", -1,
+                         &stmt, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+  const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok;
 }

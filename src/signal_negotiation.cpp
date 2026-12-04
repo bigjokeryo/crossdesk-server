@@ -940,17 +940,18 @@ void SignalNegotiation::FinishLoginTicket(
       // Solving a puzzle always yields a brand-new token; a routine login only
       // slides the existing expiry. Either way the device ends up exempt.
       if (!gate->second.used_device_ticket) {
-        if (account) {
-          const auto issued = device_db_manager_->IssueDeviceLoginTicket(
-              device_id, *account, login_public_key, days);
-          if (issued) {
-            message["device_login_ticket"] = issued->token;
-            message["device_login_ticket_expires_at"] = issued->expires_at;
-            AuditLogin(*account, device_id, "ticket_issued", source_address, "");
-          } else {
-            LOG_WARN("Failed to issue a device login ticket for [{}]",
-                     device_id);
-          }
+        // The exemption belongs to the device and its key, so an unbound device
+        // earns a ticket too; binding an account later invalidates it through
+        // the account-mismatch branch, which re-prompts the puzzle.
+        const auto issued = device_db_manager_->IssueDeviceLoginTicket(
+            device_id, account_username, login_public_key, days);
+        if (issued) {
+          message["device_login_ticket"] = issued->token;
+          message["device_login_ticket_expires_at"] = issued->expires_at;
+          AuditLogin(account_username, device_id, "ticket_issued",
+                     source_address, "");
+        } else {
+          LOG_WARN("Failed to issue a device login ticket for [{}]", device_id);
         }
       } else if (!device_db_manager_->TouchDeviceLoginTicket(device_id,
                                                              days)) {

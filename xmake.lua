@@ -152,6 +152,13 @@ target("captcha_service_test")
     add_files("tests/captcha_service_test.cpp")
     add_includedirs("src", "src/log")
 
+target("account_security_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("negotiation")
+    add_files("tests/account_security_test.cpp")
+    add_includedirs("src", "src/log", "src/device_db_manager")
+
 target("admin_auth_test")
     set_kind("binary")
     set_default(false)

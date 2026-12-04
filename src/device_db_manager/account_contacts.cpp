@@ -320,7 +320,10 @@ size_t DeviceDBManager::CleanupLoginAudit(int retention_days) {
 std::optional<DeviceLoginTicket> DeviceDBManager::IssueDeviceLoginTicket(
     const std::string& device_id, const std::string& account_username,
     const std::string& login_public_key, int lifetime_days) {
-  if (device_id.empty() || account_username.empty() ||
+  // An unbound device still earns its ticket: the exemption is about the device
+  // and its key, not about an account. A later bind rewrites the row through the
+  // account mismatch path, which is exactly what re-prompting needs.
+  if (device_id.empty() ||
       device_id.size() > kMaxContactFieldBytes ||
       account_username.size() > kMaxContactFieldBytes ||
       device_id.find('\0') != std::string::npos ||
