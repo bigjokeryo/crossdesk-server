@@ -440,4 +440,3 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 1. 通讯录里的「refused/被拒绝」类记录是否要保留（现在设计只有 member/visited 两类）？
 2. 管理后台「锁定状态」面板（§4）尚未实现——`/api/admin/risk/locks` 与清除接口留待 Phase 1.5 或 Phase 2。
 3. `change_account_password` 的新密码强度目前只校验长度 8..64 且新旧不同，是否要强制大小写+数字（设备永久密码 `ValidPermanentPassword` 已有更严的规则）？
-4. `ApplyAccountGate` 里还有两条调试用 `LOG_INFO`（"Account gate input" / "Account gate shape"）待清理。
