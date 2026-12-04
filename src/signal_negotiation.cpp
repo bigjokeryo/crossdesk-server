@@ -1268,21 +1268,21 @@ bool SignalNegotiation::change_account_password(
        message]() -> std::function<void()> {
         const auto verified =
             device_db_manager_->VerifyAccount(account, old_password);
-        return [this, hdl, account, user_id, new_password, message,
+        return [this, hdl, account, user_id, new_password, reply = message,
                 verified]() mutable {
           if (hdl.expired() ||
               transmission_manager_->GetUserId(hdl) != user_id)
             return;
           if (!verified) {
-            message["reason"] = "Incorrect account password";
+            reply["reason"] = "Incorrect account password";
             AuditLogin(account, BaseDeviceId(user_id), "password_changed", "",
                        "", "result=verify_failed");
-            send_msg_(hdl, message);
+            send_msg_(hdl, reply);
             return;
           }
           if (!device_db_manager_->ResetAccountPassword(account, new_password)) {
-            message["reason"] = "Failed to update password";
-            send_msg_(hdl, message);
+            reply["reason"] = "Failed to update password";
+            send_msg_(hdl, reply);
             return;
           }
           // Every other device loses its exemptions: the new password is a new
@@ -1299,8 +1299,8 @@ bool SignalNegotiation::change_account_password(
           }
           device_db_manager_->DeleteDeviceLoginTicketsForAccount(account, keep);
           AuditLogin(account, keep, "password_changed", "", "", "by=self");
-          message["status"] = "success";
-          send_msg_(hdl, message);
+          reply["status"] = "success";
+          send_msg_(hdl, reply);
         };
       },
       dispatch);
