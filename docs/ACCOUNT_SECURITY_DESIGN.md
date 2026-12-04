@@ -106,7 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_account_contacts_last
 | `contacts_sync` | C→S | 请求全量刷新，回包 `account_contacts`（同时补写调用者自己的 `member` 行） |
 | `list_devices` | C→S | 空；回包 `devices:[{device_id, alias, group, online, last_connected_at, key_bound, self}]` |
 | `revoke_device` | C→S | `device_id`, `request_id`；非本账号设备统一回 `reason="Unknown device"`（不泄露存在性） |
-| `change_account_password` | C→S | `old_password`, `new_password`(8..64，必须不同)；成功后回 `status` |
+| `change_account_password` | C→S | `old_password`, `new_password`(8..64，必须含大写、小写和数字，且必须不同)；成功后回 `status` |
 
 编辑权限：只能改本账号内的条目；`alias/group` 长度限制 32 字符、禁控制字符。
 
@@ -439,4 +439,14 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 ## 11. 待确认
 
 1. 通讯录里的「refused/被拒绝」类记录是否要保留（现在设计只有 member/visited 两类）？
-2. `change_account_password` 的新密码强度目前只校验长度 8..64 且新旧不同，是否要强制大小写+数字（设备永久密码 `ValidPermanentPassword` 已有更严的规则）？
+
+## 12. 账号密码强度策略（已定稿）
+
+账号密码只有**一条**规则，由 `src/common/password_policy.h` 的 `PasswordPolicy::ValidAccountPassword` 实现，后台建号、后台重置密码、`change_account_password` 三处共用：
+
+- 长度 **8..64 字节**（闭区间）。
+- 必须同时包含**大写字母、小写字母、数字**各至少一个；不要求特殊字符。
+- 只按 ASCII 判定，非 ASCII 字节既不满足任何字符类也算进长度。
+- 违规时的对外文案统一为 `Password must be 8-64 characters with upper, lower and digit`（`PasswordPolicy::RuleText()`）。
+
+历史差异（本次已消除）：后台建号/重置原本是 8..128 且只要求「字母+数字」，`change_account_password` 只查 8..64，两边不一致，导致一边能设、另一边拒绝。设备永久密码的 `ValidPermanentPassword`（8..64 + 大小写 + 数字）规则本来就更严，**不随本次改动变化**。

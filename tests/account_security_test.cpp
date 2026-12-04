@@ -476,7 +476,65 @@ void TestDisabledCaptchaSkipsTheGate() {
          "disabled: no device ticket is issued when the gate is off");
 }
 
-// The captcha handler must not hand out a challenge it cannot honour.
+// The account password policy is shared by the admin console and the signal
+// protocol; a weak new password must be refused with the same wording both
+// places use.
+void TestAccountPasswordPolicyIsEnforcedOnChange() {
+  Harness h("policy");
+  const auto device = RegisterDevice(h, "policy");
+  h.db->CreateAccount("frank", "FrankPass123");
+  h.db->BindAccountDevice(device.id, "frank");
+
+  auto keep = std::shared_ptr<int>();
+  const auto hdl = LiveHandle(&keep);
+  h.negotiation->login_user(
+      hdl,
+      LoginRequest(device.id, device.password, "captcha_ticket",
+                   h.SolveCaptcha()),
+      "203.0.113.7:5000");
+  expect(h.Last().value("status", "") == "success", "policy: login succeeds");
+
+  const auto change = [&](const std::string& new_password) {
+    h.Clear();
+    h.negotiation->change_account_password(
+        hdl, json{{"type", "change_account_password"},
+                  {"old_password", "FrankPass123"},
+                  {"new_password", new_password}});
+    return h.Last();
+  };
+
+  // Too short, and 64 bytes is the inclusive upper bound.
+  expect(change("Fr1").value("status", "") == "fail",
+         "policy: a short password is refused");
+  std::string too_long = "Aa1" + std::string(62, 'x');
+  expect(too_long.size() == 65, "policy: the over-long fixture is 65 bytes");
+  expect(change(too_long).value("status", "") == "fail",
+         "policy: a 65 byte password is refused");
+
+  // Each required character class is load bearing.
+  expect(change("alllowercase1").value("status", "") == "fail",
+         "policy: a password without an uppercase letter is refused");
+  expect(change("ALLUPPERCASE1").value("status", "") == "fail",
+         "policy: a password without a lowercase letter is refused");
+  expect(change("NoDigitsHere").value("status", "") == "fail",
+         "policy: a password without a digit is refused");
+  expect(change(std::string()).value("status", "") == "fail",
+         "policy: an empty password is refused");
+
+  // The refusal reason is the shared human readable rule text.
+  const auto rejected = change("alllowercase1");
+  expect(rejected.value("reason", "") ==
+             "Password must be 8-64 characters with upper, lower and digit",
+         "policy: the refusal quotes the shared rule text");
+
+  // A conforming password of exactly 8 bytes is accepted.
+  const auto accepted = change("Abc12345");
+  expect(accepted.value("status", "") == "success",
+         "policy: an 8 byte password with every class is accepted");
+  expect(h.db->VerifyAccount("frank", "Abc12345"),
+         "policy: the accepted password took effect");
+}
+
 void TestCaptchaServiceUnavailableIsAServerFault() {
   CaptchaService::Config config;
   config.enabled = true;
@@ -501,6 +559,7 @@ int main() {
   TestContactsSyncAndUpdate();
   TestListAndRevokeDevices();
   TestAccountPasswordChangeRevokesOtherDevices();
+  TestAccountPasswordPolicyIsEnforcedOnChange();
   TestDisabledCaptchaSkipsTheGate();
   TestCaptchaServiceUnavailableIsAServerFault();
 

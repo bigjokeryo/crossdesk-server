@@ -10,6 +10,7 @@
 
 #include "admin_auth.h"
 #include "device_db_manager.h"
+#include "password_policy.h"
 #include "presence_manager.h"
 #include "transmission_manager.h"
 
@@ -501,6 +502,29 @@ int main() {
          "disconnect missing transmission is idempotent");
   expect(already_closed.body.find("already_closed") != std::string::npos,
          "idempotent disconnect reports already_closed");
+
+  // The account password policy shared with the signal protocol. The admin
+  // console used to accept 8..128 characters of any kind, so a password created
+  // here could be rejected by change_account_password and vice versa.
+  expect(PasswordPolicy::ValidAccountPassword("Abc12345"),
+         "policy: the 8 byte lower bound is accepted");
+  expect(PasswordPolicy::ValidAccountPassword("Aa1" + std::string(61, 'x')),
+         "policy: the 64 byte upper bound is accepted");
+  expect(!PasswordPolicy::ValidAccountPassword("Aa1" + std::string(62, 'x')),
+         "policy: 65 bytes is refused");
+  expect(!PasswordPolicy::ValidAccountPassword("Abc1234"),
+         "policy: 7 bytes is refused");
+  expect(!PasswordPolicy::ValidAccountPassword("abcdefg1"),
+         "policy: no uppercase letter is refused");
+  expect(!PasswordPolicy::ValidAccountPassword("ABCDEFG1"),
+         "policy: no lowercase letter is refused");
+  expect(!PasswordPolicy::ValidAccountPassword("Abcdefgh"),
+         "policy: no digit is refused");
+  expect(!PasswordPolicy::ValidAccountPassword(""),
+         "policy: an empty password is refused");
+  expect(std::string(PasswordPolicy::RuleText()) ==
+             "Password must be 8-64 characters with upper, lower and digit",
+         "policy: the rule text is the documented one");
 
   return failures == 0 ? 0 : 1;
 }

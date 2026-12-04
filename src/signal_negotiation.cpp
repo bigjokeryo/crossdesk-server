@@ -1,6 +1,7 @@
 #include "signal_negotiation.h"
 #include "captcha_service.h"
 #include "controller_identity.h"
+#include "password_policy.h"
 #include "session_recovery.h"
 
 #include <openssl/crypto.h>
@@ -1263,10 +1264,9 @@ bool SignalNegotiation::change_account_password(
     send_msg_(hdl, message);
     return true;
   }
-  // The same format rule the account gate enforces on creation.
-  if (new_password.size() < 8 || new_password.size() > 64 ||
-      new_password.find('\0') != std::string::npos) {
-    message["reason"] = "Password must be 8-64 characters";
+  // The same account password policy the admin console enforces.
+  if (!PasswordPolicy::ValidAccountPassword(new_password)) {
+    message["reason"] = PasswordPolicy::RuleText();
     send_msg_(hdl, message);
     return true;
   }

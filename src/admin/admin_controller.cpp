@@ -3,6 +3,7 @@
 #include "notification_service.h"
 #include "captcha_service.h"
 #include "log.h"
+#include "password_policy.h"
 
 #include <algorithm>
 #include <asio/ip/address.hpp>
@@ -54,7 +55,7 @@ bool IsAdminPagePath(std::string path) {
 }
 
 // Server-side account credentials. Usernames are normalized to lowercase
-// before validation; passwords must mix letters and digits.
+// before validation; passwords follow the shared account password policy.
 bool ValidAccountUsername(const std::string& username) {
   if (username.size() < 3 || username.size() > 32) return false;
   return std::all_of(username.begin(), username.end(), [](unsigned char c) {
@@ -64,13 +65,7 @@ bool ValidAccountUsername(const std::string& username) {
 }
 
 bool ValidAccountPassword(const std::string& password) {
-  if (password.size() < 8 || password.size() > 128) return false;
-  bool letter = false, digit = false;
-  for (const unsigned char c : password) {
-    if (std::isalpha(c)) letter = true;
-    else if (std::isdigit(c)) digit = true;
-  }
-  return letter && digit;
+  return PasswordPolicy::ValidAccountPassword(password);
 }
 
 int HexValue(char ch) {

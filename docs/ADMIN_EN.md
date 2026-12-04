@@ -49,6 +49,8 @@ Captcha failures and password failures **share one budget**: the `Operation::Dev
 
 **Accounts** (`/admin/accounts`) creates accounts, resets their passwords, deletes them, and — after re-confirming the administrator password — **reveals an account's current password** (only when that password was set through the console or a client after this feature shipped; otherwise the reveal returns `password_unavailable`).
 
+Account passwords follow **one** rule: 8..64 bytes containing at least one uppercase letter, one lowercase letter and one digit (no special characters required). Console creation, console reset and the client's `change_account_password` share the same implementation, so a password accepted by one path is accepted by the others; violations return `400 invalid_account` in the console and `Password must be 8-64 characters with upper, lower and digit` as the protocol `reason`.
+
 An account is what turns the server-side account gate on: **once at least one account exists, device logins need the slide puzzle**, and two devices on the same account skip the remote-connection password. Deleting an account removes its membership; its devices can still log in but must repeat the account and puzzle flow. Deleting an account does not touch devices themselves, historical audit rows, or presence.
 
 The server maintains the membership and contact relations: `BindAccountDevice` writes a `member` row, a remote-control session writes a `visited` row for both ends (upgrades to `member`, never downgrades back), and a device delete cascades through a trigger. `visited` rows expire after `CROSSDESK_LOG_RETENTION_DAYS`; `member` rows live as long as the binding.
