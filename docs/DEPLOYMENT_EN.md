@@ -74,6 +74,15 @@ sudo docker compose ps
 
 `crossdesk_server` creates its certificate and database on first startup; `crossdesk_coturn` waits for the certificate files. `crossdesk_captcha` (the slide-captcha sidecar) runs with `network_mode: host` and listens on loopback only: **publish no port for it, and never point `CROSSDESK_CAPTCHA_ADDR` at a public address** — its `/api/v1/manage/*` routes have no authentication layer to fall back on. The Compose health check only verifies that the key/certificate files exist. Also verify the status API below and an actual client connection.
 
+> **The captcha sidecar has no working health check.** `go-captcha-service:1.0.5` ships a `-health-check` self-test that is broken (it prints `HTTP health check failed: <nil>` and exits 1), and the scratch base image has no shell for a probe command. `compose.yaml` therefore disables its healthcheck and `crossdesk_server` only waits for it to **start** (`service_started`), not to become ready. Before taking traffic, confirm it by hand:
+>
+> ```bash
+> curl -s "http://127.0.0.1:8080/api/v1/public/get-data?id=slide-default" | head -c 80
+> # expect it to start with {"code":200,; if not, check the crossdesk_captcha container and port 8080
+> ```
+>
+> When the sidecar is unreachable the server fails **closed**: logins are rejected rather than skipping the puzzle. That is an availability concern, not a security one.
+
 > Pulling from `docker.io` often times out in mainland China. Set `CROSSDESK_CAPTCHA_IMAGE` in `.env` to a mirror prefix such as `docker.1ms.run/wenlng/go-captcha-service:1.0.5`; keep the tag at `1.0.5`, since the server only accepts `data == "ok"` from `check-data`.
 
 All connection examples below use the Compose default, **9099**. If you change it, update subsequent URLs and client settings as well. Running the binary directly without a port argument defaults to **9090**.
@@ -227,15 +236,19 @@ The account gate turns on as soon as at least one account exists (`/admin/accoun
 - **Device login requires the slide puzzle first.** On the first login — or after an account switch, a device-key change, or ticket expiry — the server answers `{"status":"fail","reason":"captcha_required","error_code":"CAPTCHA_REQUIRED"}`. The client then calls two routes on the same HTTPS port:
 
   ```bash
-  # Fetch a slide challenge (base64 images, no answer)
+  # Fetch a slide challenge (base64 master/thumb images, no answer;
+  # display_x/display_y is where the thumb sits initially, not the answer)
   curl --fail --cacert ... https://<host>:9099/api/captcha/challenge
 
-  # Submit the horizontal offset after the user drags (value is in pixels)
+  # Submit the notch's absolute coordinates on the master image as "x,y"
+  # (decimal integers, NOT an offset and NOT the display position)
   curl --fail --cacert ... -X POST https://<host>:9099/api/captcha/verify \
     -H 'Content-Type: application/json' \
-    -d '{"challenge_id":"<id from above>","value":"132"}'
+    -d '{"challenge_id":"<id from above>","value":"135,131"}'
   # Success returns {"ticket":"<43 chars>","expires_in":300}
   ```
+
+  The puzzle gets **exactly one attempt**: `check-data` consumes the challenge, so a wrong answer burns the `challenge_id` — resubmitting the correct value fails too and the client must fetch a new image.
 
   Resend `login` with the ticket in the `captcha_ticket` field. A successful login returns `device_login_ticket`; that ticket then skips the puzzle, lives for `CROSSDESK_DEVICE_TICKET_DAYS`, and is renewed on every login.
 - Tickets are **single-use, valid for 5 minutes, and bound to an address block** (IPv4 `/24`, IPv6 `/48`). Behind a reverse proxy the server must see the real client address, otherwise clients behind the same egress cannot reuse their ticket.

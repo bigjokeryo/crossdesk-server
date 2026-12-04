@@ -67,7 +67,12 @@ services:
       start_period: 10s
     depends_on:
       captcha:
-        condition: service_healthy
+        # The sidecar's own `-health-check` mode is broken in 1.0.5 (it reports
+        # "HTTP health check failed: <nil>" and exits 1) and the image is built
+        # from scratch, so there is no shell to write a probe with. Starting
+        # order is all we can guarantee; the server already treats an
+        # unreachable sidecar as a fail-closed gate and retries per request.
+        condition: service_started
     logging:
       # Application files have time-based retention. Avoid an unexpired copy
       # in Docker's json-file driver, which only supports size/count rotation.
@@ -92,14 +97,13 @@ services:
     volumes:
       - "${CROSSDESK_CAPTCHA_CONFIG:-./docker/captcha/config.json}:/app/config.json:ro"
       - "${CROSSDESK_CAPTCHA_PUZZLE_CONFIG:-./docker/captcha/gocaptcha.json}:/app/gocaptcha.json:ro"
+    # No healthcheck: 1.0.5 ships a `-health-check` mode that fails against its
+    # own listener (exit 1), and the scratch base image has no /bin/sh for a
+    # CMD-SHELL probe. The image bakes a CMD-SHELL HEALTHCHECK that therefore can
+    # never pass, so it is disabled here rather than reported as unhealthy
+    # forever. The server dials the sidecar per request instead.
     healthcheck:
-      # The image ships a health-check mode that probes its own HTTP listener;
-      # Compose needs the port to be dialable before the server starts gating.
-      test: ["CMD", "/app/go-captcha-service", "--health-check"]
-      interval: 10s
-      timeout: 3s
-      retries: 6
-      start_period: 5s
+      disable: true
     mem_limit: "${CROSSDESK_CAPTCHA_MEMORY_LIMIT:-256m}"
     pids_limit: 128
     logging:

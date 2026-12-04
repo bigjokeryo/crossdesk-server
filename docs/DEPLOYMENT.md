@@ -74,6 +74,15 @@ sudo docker compose ps
 
 `crossdesk_server` 会首次生成证书并创建数据库；`crossdesk_coturn` 等待证书文件就绪后启动。`crossdesk_captcha`（拼图 sidecar）以 `network_mode: host` 只监听回环，**不要为它开放任何端口，也不要把 `CROSSDESK_CAPTCHA_ADDR` 指向公网地址**——它的 `/api/v1/manage/*` 没有任何鉴权层可依赖。Compose 的健康检查只确认密钥和证书文件存在，还需通过下文的状态接口及实际客户端连接验证服务。
 
+> **拼图 sidecar 没有可用的健康检查。** `go-captcha-service:1.0.5` 自带的 `-health-check` 自检是坏的（输出 `HTTP health check failed: <nil>` 并退出 1），镜像又是 scratch 基础、没有 shell 可写探测命令，所以 `compose.yaml` 显式禁用了它的 healthcheck，`crossdesk_server` 只等它**启动**（`service_started`）而不等它就绪。放流量前请手工确认一次：
+>
+> ```bash
+> curl -s "http://127.0.0.1:8080/api/v1/public/get-data?id=slide-default" | head -c 80
+> # 期望以 {"code":200, 开头；连不通就检查 crossdesk_captcha 容器与 8080 端口占用
+> ```
+>
+> sidecar 不可达时服务端按**失败关闭**处理：登录会被拒（而不是跳过拼图），所以这是可用性问题，不是安全问题。
+
 > 国内网络拉取 `docker.io` 常超时。此时把 `.env` 的 `CROSSDESK_CAPTCHA_IMAGE` 改成镜像站前缀即可，例如 `docker.1ms.run/wenlng/go-captcha-service:1.0.5`；镜像 tag 必须保持 `1.0.5`，服务端只认 `check-data` 的 `data == "ok"`。
 
 本文连接示例均使用 Compose 默认端口 **9099**；如果修改了端口，后续 URL 和客户端配置也要一起修改。直接运行二进制且不传端口参数时，程序默认使用 **9090**。
@@ -227,15 +236,17 @@ curl --fail https://your-domain.example.com:9099/stats
 - **设备登录需要先过拼图。** 设备首次登录（或换了账号、换了设备密钥、票据过期）时服务端回 `{"status":"fail","reason":"captcha_required","error_code":"CAPTCHA_REQUIRED"}`，客户端随后调用同一条 HTTPS 端口上的两条路由：
 
   ```bash
-  # 取一张缺口拼图（图片为 base64，不含答案）
+  # 取一张缺口拼图（返回主图与拼图块的 base64，不含答案；display_x/display_y 是拼图块初始摆放位置）
   curl --fail --cacert ... https://<host>:9099/api/captcha/challenge
 
-  # 用户横向拖动后提交水平偏移（value 为像素值）
+  # 用户横向拖动后提交缺口在主图里的绝对坐标，格式严格为 "x,y"（十进制定点，不是偏移量、不是展示位置）
   curl --fail --cacert ... -X POST https://<host>:9099/api/captcha/verify \
     -H 'Content-Type: application/json' \
-    -d '{"challenge_id":"<上一步返回值>","value":"132"}'
+    -d '{"challenge_id":"<上一步返回值>","value":"135,131"}'
   # 成功回 {"ticket":"<43 字符>","expires_in":300}
   ```
+
+  注意拼图**只有一次机会**：`check-data` 调用即消费挑战，答错后同一个 `challenge_id` 再提交正确答案也会失败，必须重新取图。
 
   把 `ticket` 作为 `captcha_ticket` 字段重发 `login`，通过后回包带 `device_login_ticket`；此后这台设备用该票据跳过拼图，有效期由 `CROSSDESK_DEVICE_TICKET_DAYS` 控制并在每次登录时续期。
 - 拼图票据**一次性、5 分钟、绑定来源 IP 段**（IPv4 `/24`、IPv6 `/48`）。反向代理时必须让服务端看到真实客户端地址，否则同一出口下的其它客户端无法复用票据。

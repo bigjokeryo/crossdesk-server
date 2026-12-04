@@ -390,7 +390,8 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
    - 登录接入验证码两阶段 + 设备票据校验/续期（§3.6）；`DEVICE_KEY_REQUIRED` 的 `device_key` 路径同样过闸门（`src/device_login.cpp`）。
 3. ✅ `CaptchaService`（`src/captcha_service.{h,cpp}`）：sidecar 的客户端 + 票据签发器；极简 HTTP/1.1 客户端与微型 JSON 读取器，无新依赖；内存存待校验挑战与已签发票据（上限 16384，TTL 5 分钟）；backend 可注入以便单测。
 4. ✅ `SignalServer`：`/api/captcha/challenge`、`/api/captcha/verify` 两条 HTTP 路由（反代 sidecar）；TLS 路径参数化（`CROSSDESK_TLS_CERT_PATH`/`CROSSDESK_TLS_KEY_PATH`/`CROSSDESK_TLS_RELOAD_INTERVAL_MS`），`notAfter` 倒退保护，重载失败保留旧 context。
-5. ✅ `compose.yaml`：新增 `captcha` 服务（`${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`）+ `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`；server 与 `docker/start.sh` 全量证书参数化；coturn 复用同一组证书文件变量。
+5. ✅ `compose.yaml`：新增 `captcha` 服务（`${CROSSDESK_CAPTCHA_IMAGE:-wenlng/go-captcha-service:1.0.5}`）+ `docker/captcha/config.json`、`docker/captcha/gocaptcha.json`（1.0.5 的 v1 schema，实测 5 个 builder 全部可用）；server 与 `docker/start.sh` 全量证书参数化；coturn 复用同一组证书文件变量。
+   - **sidecar 没有可用的 healthcheck**：1.0.5 的 `-health-check` 是取值为字符串的 flag（传 `--health-check` 直接 exit 2），而 `-health-check=true` 的自检本身是坏的（`[App] Filed to health check` + `HTTP health check failed: <nil>`，exit 1）；镜像基于 scratch，既没有 `/bin/sh` 也没有 curl，镜像自带的 `CMD-SHELL` HEALTHCHECK 必然失败。因此 `captcha` 服务显式 `healthcheck: disable: true`，`crossdesk-server` 对它的 `depends_on` 从 `service_healthy` 降级为 `service_started`，就绪性由 server 侧每次请求失败关闭来兜底。
 6. ✅ `AdminController`：`/api/admin/login` 接入验证码（缺票回 400 `captcha_required`）；新增 `/api/admin/login-audit` 查询接口。
    - 锁定视觉化与解锁复用现成的 `/admin/risk` 面板与 `/api/admin/risk` 接口（§4），**未新增 `/api/admin/risk/locks`**。
 7. ✅ 单元测试：新增 `tests/account_contacts_test.cpp`（存储层）、`tests/captcha_service_test.cpp`（票据与地址桶）、`tests/account_security_test.cpp`（端到端：闸门、票据、通讯录、设备管理、改密）；全量 11 个测试 target 通过。
@@ -413,6 +414,7 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 ## 9. 部署验证清单
 
 - [ ] `docker compose config` 无未解析变量
+- [ ] `curl "http://127.0.0.1:8080/api/v1/public/get-data?id=slide-default"` 返回 `code:200`（sidecar 没有可用 healthcheck，必须手工确认）
 - [ ] 容器启动后日志出现 `TLS context loaded and published`
 - [ ] `openssl s_client -connect <host>:<port> -servername <domain>` 证书链与 Lucky 一致
 - [ ] 替换 Lucky 证书文件后 60s 内服务端日志出现新的 TLS 重载记录，已有连接不断
@@ -442,6 +444,7 @@ CREATE INDEX IF NOT EXISTS idx_login_audit_account_time
 | R7 | 服务端与 coturn 共用证书路径，改配置易漏 | 两个 env 变量统一引用，compose 里 coturn 直接复用 |
 | R8 | 国内环境拉不到 `docker.io` 镜像 | `CROSSDESK_CAPTCHA_IMAGE` 可覆盖为 `docker.1ms.run/...` 镜像前缀；sidecar 不得外网可达 |
 | R9 | 服务端与 sidecar 版本耦合（答案格式可能变） | 镜像固定 `1.0.5`；已按实测契约对齐（`code:200` 信封、蛇形字段名、`value` 为 `"x,y"` 绝对坐标）；`check-data` 只认 `data == "ok"`，其它一律按未通过；sidecar 不可达时失败关闭（登录被拒）而不是放行 |
+| R10 | sidecar 无健康探测（self-check 损坏、scratch 无 shell） | 只能保证启动顺序（`service_started`），不保证就绪；sidecar 起得慢或崩溃时表现为登录被拒。部署验证清单要求先手工 `curl /api/v1/public/get-data?id=slide-default` 确认 200 再放流量 |
 
 ---
 
