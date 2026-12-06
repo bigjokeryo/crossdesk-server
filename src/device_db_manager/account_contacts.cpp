@@ -197,6 +197,27 @@ bool DeviceDBManager::UpdateAccountContact(const std::string& account_username,
   return sqlite3_step(stmt.get()) == SQLITE_DONE && sqlite3_changes(db_) == 1;
 }
 
+bool DeviceDBManager::DeleteAccountContact(
+    const std::string& account_username, const std::string& device_id) {
+  if (account_username.empty() || device_id.empty() ||
+      account_username.size() > kMaxContactFieldBytes ||
+      device_id.size() > kMaxContactFieldBytes ||
+      account_username.find('\0') != std::string::npos ||
+      device_id.find('\0') != std::string::npos) {
+    return false;
+  }
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  // Only the visited row is removable per device: a member row is owned by the
+  // account binding and disappears only when the device is unbound.
+  auto stmt = Prepare(db_,
+      "DELETE FROM account_contacts WHERE account_username=? AND device_id=? "
+      "AND relation='visited';");
+  if (!stmt) return false;
+  Bind(stmt, 1, account_username);
+  Bind(stmt, 2, NormalizedDeviceId(device_id));
+  return sqlite3_step(stmt.get()) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+}
+
 size_t DeviceDBManager::CleanupAccountContacts(int retention_days) {
   if (retention_days < 1 || retention_days > 3650) return 0;
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);

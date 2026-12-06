@@ -157,6 +157,31 @@ int main() {
            "the member row survives cleanup");
   }
 
+  // ---- Address book deletion ---------------------------------------------
+  {
+    Fixture f;
+    expect(f.db->CreateAccount("alice", "password-alice-1"),
+           "deletion fixture account exists");
+    f.Credential("100000001");
+    f.Credential("200000001");
+    expect(f.db->BindAccountDevice("100000001", "alice"),
+           "deletion fixture device is bound");
+    expect(f.db->UpsertAccountContact("alice", "100000001", "member", 0),
+           "deletion fixture member row exists");
+    expect(f.db->UpsertAccountContact("alice", "200000001", "visited", Now()),
+           "deletion fixture visited row exists");
+    expect(!f.db->DeleteAccountContact("alice", "100000001"),
+           "a member row cannot be deleted as a contact");
+    expect(f.db->DeleteAccountContact("alice", "200000001"),
+           "the visited row is deleted");
+    expect(f.db->ListAccountContacts("alice").size() == 1,
+           "only the member row remains after the delete");
+    expect(!f.db->DeleteAccountContact("alice", "200000001"),
+           "deleting the same contact twice fails");
+    expect(!f.db->DeleteAccountContact("bob", "200000001"),
+           "another account cannot delete the row");
+  }
+
   // ---- Login audit --------------------------------------------------------
   {
     Fixture f;

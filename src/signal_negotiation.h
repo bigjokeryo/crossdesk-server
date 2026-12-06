@@ -58,7 +58,15 @@ class SignalNegotiation {
 
   void SetSendMsgCallback(
       std::function<void(websocketpp::connection_hdl, json)> send_msg) {
-    send_msg_ = send_msg;
+    send_msg_ = std::move(send_msg);
+  }
+
+  // Revoking a device must also drop its signaling connection; the server owns
+  // the websocket registry, so negotiation only asks for the close.
+  void SetCloseConnectionCallback(
+      std::function<void(websocketpp::connection_hdl, const char*)>
+          close_connection) {
+    close_connection_ = std::move(close_connection);
   }
 
   // Returns true for synchronous success. With a dispatcher, success is
@@ -94,6 +102,7 @@ class SignalNegotiation {
   // Account-management messages (available once the gate has passed).
   bool update_contact(websocketpp::connection_hdl hdl, const json& j);
   bool contacts_sync(websocketpp::connection_hdl hdl, const json& j);
+  bool delete_contact(websocketpp::connection_hdl hdl, const json& j);
   bool list_devices(websocketpp::connection_hdl hdl, const json& j);
   bool revoke_device(websocketpp::connection_hdl hdl, const json& j);
   bool change_account_password(websocketpp::connection_hdl hdl, const json& j,
@@ -174,6 +183,8 @@ class SignalNegotiation {
   std::chrono::steady_clock::time_point next_login_challenge_cleanup_{};
   CredentialWorkLimiter key_login_limiter_{DeviceAuthLimiter::Clock::now, 120};
   std::function<void(websocketpp::connection_hdl, json)> send_msg_;
+  std::function<void(websocketpp::connection_hdl, const char*)>
+      close_connection_;
   std::mutex password_change_mutex_;
   std::unordered_map<std::string, PasswordChangeResult>
       password_change_results_;

@@ -1128,6 +1128,47 @@ bool SignalNegotiation::contacts_sync(websocketpp::connection_hdl hdl,
   return true;
 }
 
+bool SignalNegotiation::delete_contact(websocketpp::connection_hdl hdl,
+                                       const json& j) {
+  json reply = {{"type", "delete_contact"}, {"status", "fail"}};
+  std::string request_id;
+  if (GetStringField(j, "request_id", request_id) && !request_id.empty())
+    reply["request_id"] = request_id;
+  const auto user_id = transmission_manager_->GetUserId(hdl);
+  reply["user_id"] = user_id;
+  std::string target;
+  if (!GetStringField(j, "device_id", target) || target.empty() ||
+      target.size() > 128 || target.find('\0') != std::string::npos) {
+    reply["reason"] = "Missing or invalid device_id";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  target = BaseDeviceId(target);
+  reply["device_id"] = target;
+  if (!AccountsEnabled() || user_id.empty() || !IsAccountVerified(hdl)) {
+    reply["reason"] = "Not authenticated";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  const auto account =
+      device_db_manager_->GetAccountOfDevice(BaseDeviceId(user_id));
+  if (!account) {
+    reply["reason"] = "Unknown device";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  // Only the visited row of this account is removable here. A member row is
+  // owned by the device binding and is removed by revoking the device.
+  if (!device_db_manager_->DeleteAccountContact(*account, target)) {
+    reply["reason"] = "Unknown contact";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  reply["status"] = "success";
+  send_msg_(hdl, reply);
+  return true;
+}
+
 bool SignalNegotiation::list_devices(websocketpp::connection_hdl hdl,
                                      const json& j) {
   (void)j;
@@ -1204,6 +1245,12 @@ bool SignalNegotiation::revoke_device(websocketpp::connection_hdl hdl,
     send_msg_(hdl, reply);
     return true;
   }
+  if (target == BaseDeviceId(user_id)) {
+    // Revoking yourself would delete the binding this connection is using.
+    reply["reason"] = "Cannot revoke the device you are signed in on";
+    send_msg_(hdl, reply);
+    return true;
+  }
   // Revocation is one logical deletion: the binding, the key, the reconnect
   // credential and the captcha exemption all have to go together, otherwise the
   // device keeps a path back in.
@@ -1220,6 +1267,12 @@ bool SignalNegotiation::revoke_device(websocketpp::connection_hdl hdl,
              "by=" + BaseDeviceId(user_id));
   reply["status"] = "success";
   send_msg_(hdl, reply);
+  // A revoked device must not keep a live connection: its binding, login key,
+  // reconnect credential and ticket are all gone, so the session is a ghost.
+  const auto revoked = transmission_manager_->GetWsHandle(target);
+  if (!revoked.expired() && close_connection_) {
+    close_connection_(revoked, "Device revoked");
+  }
   return true;
 }
 
@@ -1574,6 +1627,16 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
     std::string generation;
     device_db_manager_->StartRemoteControlSession(transmission_id, host_id,
                                                   user_id, &generation);
+
+    // Address book: this account actively reached that device. Incoming
+    // connections stay local to the target client, so only the controller's
+    // account records a row. A member row keeps its relation and just gets a
+    // fresher last_connected_at.
+    if (const auto controller_account =
+            device_db_manager_->GetAccountOfDevice(BaseDeviceId(user_id))) {
+      device_db_manager_->UpsertAccountContact(
+          *controller_account, BaseDeviceId(host_id), "visited", 0);
+    }
 
     json message = {{"type", "user_join_transmission"},
                     {"transmission_id", transmission_id},

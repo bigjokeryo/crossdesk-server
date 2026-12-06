@@ -317,6 +317,10 @@ class DeviceDBManager {
                             const std::string& device_id,
                             const std::string& alias,
                             const std::string& group_name);
+  // Removes this account's visited row for one device. Member rows never go
+  // through here: unbinding the device (revoke) owns those.
+  bool DeleteAccountContact(const std::string& account_username,
+                            const std::string& device_id);
   // Drops visited rows whose device has been silent for retention_days.
   size_t CleanupAccountContacts(int retention_days);
 

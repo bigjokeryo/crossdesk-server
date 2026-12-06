@@ -317,6 +317,11 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
   signal_negotiation_->SetSendMsgCallback(std::bind(&SignalServer::SendMsg,
                                                     this, std::placeholders::_1,
                                                     std::placeholders::_2));
+  signal_negotiation_->SetCloseConnectionCallback(
+      [this](websocketpp::connection_hdl target, const char* reason) {
+        CloseConnection(target, reason,
+                        websocketpp::close::status::normal);
+      });
   presence_manager_ = std::make_unique<PresenceManager>();
   presence_manager_->SetSendMsgCallback(std::bind(&SignalServer::SendMsg, this,
                                                   std::placeholders::_1,
@@ -1998,6 +2003,9 @@ void SignalServer::ProcessMessage(
         break;
       case "contacts_sync"_H:
         valid = signal_negotiation_->contacts_sync(hdl, j);
+        break;
+      case "delete_contact"_H:
+        valid = signal_negotiation_->delete_contact(hdl, j);
         break;
       case "list_devices"_H:
         valid = signal_negotiation_->list_devices(hdl, j);
