@@ -1331,6 +1331,29 @@
       clearTimeout(searchTimers.devices);
       searchTimers.devices = setTimeout(refreshLists, 250);
     });
+    // Chrome ignores autocomplete="off" and, once the login form has been
+    // submitted in the same document, leaks the saved admin username into the
+    // search boxes — silently filtering the device list by it. The boxes start
+    // readonly (autofill cannot enter them); focusing makes one editable, and
+    // a value that appeared without trusted user typing is cleared once so the
+    // list is not filtered by the leaked username.
+    for (const searchId of ['device-search', 'session-search', 'risk-search']) {
+      const searchInput = document.getElementById(searchId);
+      if (!searchInput) continue;
+      searchInput.addEventListener('focus', () => {
+        searchInput.readOnly = false;
+        if (searchInput.value && !searchInput.dataset.userTyped) {
+          searchInput.value = '';
+          searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+      searchInput.addEventListener('input', (event) => {
+        if (event.isTrusted) searchInput.dataset.userTyped = '1';
+      });
+      searchInput.addEventListener('blur', () => {
+        if (!searchInput.value) searchInput.readOnly = true;
+      });
+    }
     document.querySelectorAll('[data-device-filter]').forEach(button => {
       button.addEventListener('click', () => {
         state.devices.filter = button.dataset.deviceFilter;

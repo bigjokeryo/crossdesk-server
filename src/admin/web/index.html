@@ -210,7 +210,7 @@
                     <path d="m16 16 4 4"/>
                   </svg>
                   <span class="sr-only" data-i18n="Search device ID">Search device ID</span>
-                  <input id="device-search" type="search" placeholder="Search device ID" data-i18n-placeholder="Search device ID" autocomplete="off">
+                  <input id="device-search" type="search" placeholder="Search device ID" data-i18n-placeholder="Search device ID" autocomplete="off" readonly>
                 </label>
                 <label class="filter-field">
                   <span data-i18n="Type">Type</span>
@@ -289,7 +289,7 @@
                     <path d="m16 16 4 4"/>
                   </svg>
                   <span class="sr-only" data-i18n="Search session or user">Search session or user</span>
-                  <input id="session-search" type="search" placeholder="Search session or user" data-i18n-placeholder="Search session or user" autocomplete="off">
+                  <input id="session-search" type="search" placeholder="Search session or user" data-i18n-placeholder="Search session or user" autocomplete="off" readonly>
                 </label>
               </div>
               <div class="table-wrap list-scroll" tabindex="0" role="region" aria-labelledby="sessions-title">
@@ -344,7 +344,7 @@
           </section>
           <section class="panel" aria-label="Risk records" data-i18n-aria-label="Risk records">
             <div class="risk-filters">
-              <input id="risk-search" maxlength="128" placeholder="Search controller, destination or IP" data-i18n-placeholder="Search controller, destination or IP" aria-label="Search controller, destination or IP" data-i18n-aria-label="Search controller, destination or IP">
+              <input id="risk-search" maxlength="128" placeholder="Search controller, destination or IP" data-i18n-placeholder="Search controller, destination or IP" aria-label="Search controller, destination or IP" data-i18n-aria-label="Search controller, destination or IP" autocomplete="off" readonly>
               <select id="risk-filter-scope" aria-label="Type" data-i18n-aria-label="Type"><option value="all" data-i18n="All types">All types</option><option value="controller" data-i18n="Controller ID">Controller ID</option><option value="ip" data-i18n="Source IP">Source IP</option><option value="pair" data-i18n="Source → destination">Source → destination</option></select>
               <select id="risk-filter-kind" aria-label="Rule source" data-i18n-aria-label="Rule source"><option value="all" data-i18n="All records">All records</option><option value="manual" data-i18n="Manual rules">Manual rules</option><option value="auto" data-i18n="Automatic records">Automatic records</option></select>
             </div>
