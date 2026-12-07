@@ -373,6 +373,18 @@
             <div id="accounts-empty" class="muted hidden" data-i18n="No accounts yet">No accounts yet</div>
           </section>
         </section>
+        <section id="contacts-page" class="hidden" data-page="contacts" aria-labelledby="contacts-title">
+          <div class="page-heading">
+            <div><h1 id="contacts-title"><span data-i18n="Contacts">Contacts</span><span id="contacts-account"></span></h1>
+              <p class="section-description"><a href="/admin/accounts" data-i18n="Back to accounts">Back to accounts</a><span class="muted" data-i18n="Bound devices open a device; visited devices were talked to. Alias and group are plain text, at most 32 bytes.">Bound devices open a device; visited devices were talked to. Alias and group are plain text, at most 32 bytes.</span></p></div>
+            <button id="contacts-refresh" type="button" data-i18n="Refresh">Refresh</button>
+          </div>
+          <section class="panel" aria-label="Account list" data-i18n-aria-label="Account list">
+            <div class="table-wrap"><table class="accounts-table contacts-table"><thead><tr><th data-i18n="Device">Device</th><th data-i18n="Relation">Relation</th><th data-i18n="Alias">Alias</th><th data-i18n="Group">Group</th><th data-i18n="First seen">First seen</th><th data-i18n="Last connected">Last connected</th><th data-i18n="Status">Status</th><th data-i18n="Action">Action</th></tr></thead><tbody id="contacts-rows"></tbody></table></div>
+            <div id="contacts-empty" class="muted hidden" data-i18n="No contacts yet">No contacts yet</div>
+            <div id="contacts-status" role="status"></div><div id="contacts-error" class="error" role="alert"></div>
+          </section>
+        </section>
         <section id="data-page" class="hidden" data-page="data" aria-labelledby="data-title">
           <div class="page-heading">
             <div>

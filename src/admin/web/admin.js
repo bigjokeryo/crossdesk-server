@@ -77,6 +77,29 @@
       'Delete account {username}? Its devices will be unbound.': '删除账号 {username}？其设备将被解绑。',
       'Not available for accounts created before this version.': '该账号创建于旧版本，密码不可显示。',
 
+      'Contacts': '通讯录',
+      'Device': '设备',
+      'Relation': '关系',
+      'Bound': '绑定',
+      'Visited': '来访',
+      'Alias': '别名',
+      'Group': '分组',
+      'First seen': '首次出现',
+      'Last connected': '最近连接',
+      'Online': '在线',
+      'Offline': '离线',
+      'Save': '保存',
+      'Remove': '移除',
+      'Back to accounts': '返回账号列表',
+      'No contacts yet': '暂无通讯录记录',
+      'Bound devices open a device; visited devices were talked to. Alias and group are plain text, at most 32 bytes.': '绑定设备指该账号名下的设备；来访设备指与其远程控制过的设备。别名与分组为纯文本，最多 32 字节。',
+      'Contact saved.': '已保存。',
+      'Bound device removed and revoked.': '绑定设备已移除并撤销登录。',
+      'Visited device removed.': '来访记录已移除。',
+      'Remove bound device {device}? This unbinds it, clears its login key, reconnect credential and captcha ticket, and disconnects it.': '移除绑定设备 {device}？将解绑该设备，清除其登录密钥、重连凭据与验证码票据，并断开其连接。',
+      'Remove visited device {device} from this address book?': '从通讯录移除来访设备 {device}？',
+      'Unable to load or update contacts. Refresh and retry.': '通讯录加载或更新失败，请刷新后重试。',
+
       'Announcements': '公告管理',
       'New announcement': '新建公告', 'Edit announcement': '编辑公告',
       'Published announcements reach all clients. Editing or republishing makes them unread again.': '公告发布后下发到所有客户端。修改或重新发布后，客户端会重新显示为未读。',
@@ -320,9 +343,13 @@
     const logoutButton = document.getElementById('logout');
     const dashboardNav = document.getElementById('dashboard-nav');
     const pagePath = window.location.pathname.replace(/\/$/, '');
-    const currentPage = pagePath === '/admin/risk' ? 'risk' : pagePath === '/admin/announcements' ? 'announcements' : pagePath === '/admin/data' ? 'data'
+    // Sub-page of accounts: the address book of one account, opened through
+    // the count link in the accounts list.
+    const contactsMatch = pagePath.match(/^\/admin\/accounts\/([a-z0-9_.-]+)\/contacts$/);
+    const contactsAccount = contactsMatch ? contactsMatch[1] : '';
+    const currentPage = contactsMatch ? 'contacts' : pagePath === '/admin/risk' ? 'risk' : pagePath === '/admin/announcements' ? 'announcements' : pagePath === '/admin/data' ? 'data'
       : pagePath === '/admin/accounts' ? 'accounts' : pagePath === '/admin/about' ? 'about' : 'overview';
-    const pageLabels = {risk: 'Risk controls', overview: 'Overview', data: 'Data management', about: 'About', announcements: 'Announcements', accounts: 'Accounts'};
+    const pageLabels = {risk: 'Risk controls', overview: 'Overview', data: 'Data management', about: 'About', announcements: 'Announcements', accounts: 'Accounts', contacts: 'Contacts'};
 
     function updateDocumentTitle() {
       const title = loginView.classList.contains('hidden') ? pageLabels[currentPage] : 'Admin Login';
@@ -377,6 +404,7 @@
       updateDocumentTitle();
       if (currentPage === 'announcements') loadAnnouncements();
       if (currentPage === 'accounts') loadAccounts();
+      if (currentPage === 'contacts') { contactsAccountElement(); loadContacts(); }
       if (currentPage === 'risk') { loadRisk(); if (!listTimer) listTimer = setInterval(loadRisk, 5000); }
       if (currentPage === 'overview') {
         refreshLists();
@@ -2053,8 +2081,12 @@
         revealButton.addEventListener('click', () => toggleAccountPassword(item.username));
         password.append(value, revealButton);
         row.append(password);
-        const devices = document.createElement('td'); devices.className = 'muted';
-        devices.textContent = item.devices.length ? item.devices.join(', ') : '—'; row.append(devices);
+        const devices = document.createElement('td');
+        const count = typeof item.device_count === 'number' ? item.device_count : (item.devices ? item.devices.length : 0);
+        const boundLink = document.createElement('a');
+        boundLink.href = `/admin/accounts/${encodeURIComponent(item.username)}/contacts`;
+        boundLink.textContent = String(count);
+        devices.append(boundLink); row.append(devices);
         const created = document.createElement('td');
         created.textContent = new Date(item.created_at * 1000).toLocaleString(locale()); row.append(created);
         const actions = document.createElement('td');
@@ -2189,6 +2221,154 @@
       mutateAccount({action: 'create', username, password});
     });
     bindPasswordToggle(accountsElement('password-toggle'), accountsElement('password'));
+
+    // ---- Per-account address book (/admin/accounts/<name>/contacts) ---------
+    const contactsElement = id => document.getElementById(`contacts-${id}`);
+    function contactsAccountElement() {
+      contactsElement('account').textContent = contactsAccount ? ` — ${contactsAccount}` : '';
+    }
+    let contactsItems = []; let contactsBusy = false; let contactsLoading = false; let contactsSerial = 0;
+    // device_id -> {alias, group} current input values; render keeps focus by
+    // never rebuilding while the user types.
+    const contactsEdits = new Map();
+    const validContactLabel = value => new TextEncoder().encode(value).length <= 32 && !/[\u0000-\u001f\u007f]/.test(value);
+    function contactsErrorKey(error) {
+      const messages = {invalid_account: 'Invalid account name or password.',
+        account_not_found: 'This account does not exist.',
+        contact_not_found: 'Unable to load or update contacts. Refresh and retry.'};
+      return messages[error && error.message] || 'Unable to load or update contacts. Refresh and retry.';
+    }
+    function contactsError(error) {
+      setMessage('contacts-error', contactsErrorKey(error));
+    }
+    async function loadContacts() {
+      if (currentPage !== 'contacts' || document.hidden || !loginView.classList.contains('hidden') || contactsBusy) return;
+      if (contactsLoading) return;
+      if (!/^[a-z0-9_.-]{3,32}$/.test(contactsAccount)) {
+        contactsError({message: 'invalid_account'}); renderContacts(); return;
+      }
+      const serial = ++contactsSerial; contactsLoading = true;
+      try {
+        const data = await accountsRequest(`/api/admin/accounts/${encodeURIComponent(contactsAccount)}/contacts`);
+        if (serial !== contactsSerial || !loginView.classList.contains('hidden')) return;
+        contactsItems = data.contacts;
+        for (const key of [...contactsEdits.keys()]) {
+          if (!contactsItems.some(item => item.device_id === key)) contactsEdits.delete(key);
+        }
+        setMessage('contacts-error', '');
+        renderContacts();
+      } catch (error) { if (serial === contactsSerial) { contactsError(error); renderContacts(); } }
+      finally { contactsLoading = false; }
+    }
+    function contactChanged(item) {
+      const draft = contactsEdits.get(item.device_id);
+      return Boolean(draft) && (draft.alias !== item.alias || draft.group !== item.group_name);
+    }
+    function markContactChanged(deviceId) {
+      const button = contactsElement('rows').querySelector(`button[data-contact-save="${deviceId}"]`);
+      const item = contactsItems.find(entry => entry.device_id === deviceId);
+      if (button && item) button.disabled = contactsBusy || !contactChanged(item);
+    }
+    function renderContacts() {
+      const rows = contactsElement('rows');
+      rows.replaceChildren();
+      for (const item of contactsItems) {
+        const draft = contactsEdits.get(item.device_id) || {alias: item.alias, group: item.group_name};
+        contactsEdits.set(item.device_id, draft);
+        const row = document.createElement('tr');
+        const device = document.createElement('td'); device.textContent = item.device_id; row.append(device);
+        const relation = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = `badge ${item.relation === 'member' ? 'active' : 'offline'}`;
+        badge.textContent = t(item.relation === 'member' ? 'Bound' : 'Visited');
+        relation.append(badge); row.append(relation);
+        for (const [field, label] of [['alias', 'Alias'], ['group', 'Group']]) {
+          const cell = document.createElement('td');
+          const input = document.createElement('input');
+          input.type = 'text'; input.maxLength = 32; input.value = draft[field];
+          input.setAttribute('aria-label', `${label} ${item.device_id}`);
+          input.dataset.contactField = field; input.dataset.contactDevice = item.device_id;
+          input.addEventListener('input', () => { draft[field] = input.value; markContactChanged(item.device_id); });
+          cell.append(input); row.append(cell);
+        }
+        const seen = document.createElement('td');
+        seen.textContent = new Date(item.first_seen_at * 1000).toLocaleString(locale()); row.append(seen);
+        const last = document.createElement('td');
+        last.textContent = item.last_connected_at ? new Date(item.last_connected_at * 1000).toLocaleString(locale()) : '—'; row.append(last);
+        const status = document.createElement('td');
+        status.textContent = item.online ? t('Online') : t('Offline');
+        status.className = 'muted'; row.append(status);
+        const actions = document.createElement('td');
+        const save = document.createElement('button');
+        save.type = 'button'; save.textContent = t('Save');
+        save.dataset.contactSave = item.device_id;
+        save.disabled = contactsBusy || !contactChanged(item);
+        save.addEventListener('click', () => saveContact(item.device_id));
+        const remove = document.createElement('button');
+        remove.type = 'button'; remove.textContent = t('Remove');
+        if (item.relation === 'member') remove.classList.add('danger');
+        remove.disabled = contactsBusy;
+        remove.addEventListener('click', () => removeContact(item));
+        actions.append(save, remove); row.append(actions);
+        rows.append(row);
+      }
+      contactsElement('empty').classList.toggle('hidden', contactsItems.length > 0);
+    }
+    function setContactsBusy(busy) {
+      contactsBusy = busy;
+      contactsElement('rows').querySelectorAll('button,input').forEach(element => element.disabled = busy);
+      renderContacts();
+    }
+    async function saveContact(deviceId) {
+      if (contactsBusy) return;
+      const item = contactsItems.find(entry => entry.device_id === deviceId);
+      if (!item) return;
+      const draft = contactsEdits.get(deviceId) || {alias: item.alias, group: item.group_name};
+      if (!validContactLabel(draft.alias) || !validContactLabel(draft.group)) {
+        contactsError({message: 'invalid_contact_label'}); return;
+      }
+      setContactsBusy(true);
+      setMessage('contacts-error', ''); setMessage('contacts-status', '');
+      try {
+        const session = await accountsRequest('/api/admin/data-session');
+        await accountsRequest(
+          `/api/admin/accounts/${encodeURIComponent(contactsAccount)}/contacts/${encodeURIComponent(deviceId)}`,
+          {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CrossDesk-CSRF': session.csrf_token},
+           body: JSON.stringify({alias: draft.alias, group: draft.group})});
+        setMessage('contacts-status', 'Contact saved.');
+        if (!loginView.classList.contains('hidden')) return;
+      } catch (error) {
+        if (!loginView.classList.contains('hidden')) return;
+        contactsError(error);
+      }
+      finally { setContactsBusy(false); }
+      loadContacts();
+    }
+    async function removeContact(item) {
+      if (contactsBusy) return;
+      const member = item.relation === 'member';
+      const confirmText = member
+        ? t('Remove bound device {device}? This unbinds it, clears its login key, reconnect credential and captcha ticket, and disconnects it.', {device: item.device_id})
+        : t('Remove visited device {device} from this address book?', {device: item.device_id});
+      if (!confirm(confirmText)) return;
+      setContactsBusy(true);
+      setMessage('contacts-error', ''); setMessage('contacts-status', '');
+      try {
+        const session = await accountsRequest('/api/admin/data-session');
+        await accountsRequest(
+          `/api/admin/accounts/${encodeURIComponent(contactsAccount)}/contacts/${encodeURIComponent(item.device_id)}?relation=${item.relation}`,
+          {method: 'DELETE', headers: {'X-CrossDesk-CSRF': session.csrf_token}});
+        contactsEdits.delete(item.device_id);
+        setMessage('contacts-status', member ? 'Bound device removed and revoked.' : 'Visited device removed.');
+        if (!loginView.classList.contains('hidden')) return;
+      } catch (error) {
+        if (!loginView.classList.contains('hidden')) return;
+        contactsError(error);
+      }
+      finally { setContactsBusy(false); }
+      loadContacts();
+    }
+    contactsElement('refresh').addEventListener('click', loadContacts);
     accountsElement('refresh').addEventListener('click', loadAccounts);
 
     dataElement('query-form').addEventListener('submit', queryDeviceData);

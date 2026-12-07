@@ -485,6 +485,140 @@ int main() {
            "disconnect clears persisted session without memory state");
     expect(db.CountActiveRemoteControlConnections() == 1,
            "disconnect removes persisted active connection");
+
+    // ---- Account address book (contacts) ------------------------------------
+    // The list reports a device count instead of device ids, the contacts
+    // sub-resource serves the per-account book, member removal is a full
+    // revoke, and visited removal only drops the row.
+    expect(db.CreateAccount("carol", "password-carol-1"), "carol created");
+    expect(db.CreateAccount("dave", "password-dave-1"), "dave created");
+    const auto device_1 = db.AddDevice("", "");
+    const auto device_2 = db.AddDevice("", "");
+    const auto device_3 = db.AddDevice("", "");
+    expect(db.BindAccountDevice(device_1.device_id, "carol"),
+           "device one bound to carol");
+    expect(db.BindAccountDevice(device_2.device_id, "dave"),
+           "device two bound to dave");
+    db.UpsertAccountContact("carol", device_1.device_id, "member", 0);
+    db.UpsertAccountContact("carol", device_3.device_id, "visited",
+                            std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now()
+                                    .time_since_epoch()).count());
+    PresenceManager contacts_presence;
+    contacts_presence.SetDeviceDB(&db);
+    contacts_presence.OnLogin(device_1.device_id, device_1.device_id, hdl);
+    AdminController contacts_controller(&auth, &contacts_presence, transmission,
+                                        &db,
+                                        [](const std::string&, nlohmann::json) {});
+    std::string contacts_disconnect_target;
+    bool contacts_disconnected = false;
+    contacts_controller.SetDeviceDisconnectCallback(
+        [&contacts_disconnect_target, &contacts_disconnected](
+            const std::string& device_id, const std::string& reason) {
+          contacts_disconnect_target = device_id;
+          contacts_disconnected = !reason.empty();
+          return true;
+        });
+    const std::string contacts_cookie = "cd_admin_session=" + *token;
+    const auto contacts_request = [&](const std::string& method,
+                                      const std::string& resource,
+                                      const std::string& body) {
+      return contacts_controller.Handle(
+          {method, resource, body, contacts_cookie, "", "application/json", ""});
+    };
+    const auto contacts_csrf = [&]() {
+      const auto response = contacts_request("GET", "/api/admin/data-session", "");
+      return nlohmann::json::parse(response.body)["csrf_token"].get<std::string>();
+    };
+
+    const auto accounts_body = nlohmann::json::parse(
+        contacts_request("GET", "/api/admin/accounts", "").body);
+    const auto carol_row = accounts_body["accounts"][0];
+    expect(carol_row["username"] == "carol" && carol_row["device_count"] == 1,
+           "accounts list reports the bound device count");
+    expect(!carol_row.contains("devices"),
+           "accounts list no longer exposes device ids");
+    expect(accounts_body["accounts"][1]["username"] == "dave" &&
+               accounts_body["accounts"][1]["device_count"] == 1,
+           "the second account also reports its device count");
+
+    auto contacts_list = nlohmann::json::parse(
+        contacts_request("GET", "/api/admin/accounts/carol/contacts", "").body);
+    expect(contacts_list["contacts"].size() == 2 &&
+               contacts_list["contacts"][0]["device_id"] == device_1.device_id &&
+               contacts_list["contacts"][0]["relation"] == "member" &&
+               contacts_list["contacts"][1]["relation"] == "visited",
+           "contacts list returns member and visited rows");
+    expect(contacts_list["contacts"][0]["online"].get<bool>() &&
+               !contacts_list["contacts"][1]["online"].get<bool>(),
+           "contacts list reports online state");
+
+    const std::string csrf = contacts_csrf();
+    const auto csrf_body = [&](const std::string& body) {
+      return contacts_controller.Handle(
+          {"POST", "/api/admin/accounts/carol/contacts/" + device_3.device_id,
+           body, contacts_cookie, csrf, "application/json", ""});
+    };
+    expect(csrf_body(R"({"alias":"desk","group":"home"})").status == 200,
+           "contact label update returns ok");
+    auto after_update = nlohmann::json::parse(
+        contacts_request("GET", "/api/admin/accounts/carol/contacts", "").body);
+    expect(after_update["contacts"][1]["alias"] == "desk" &&
+               after_update["contacts"][1]["group_name"] == "home",
+           "contact label update is persisted");
+    expect(csrf_body(R"({"alias":"front desk","group":""})").status == 200,
+           "second label update returns ok");
+    after_update = nlohmann::json::parse(
+        contacts_request("GET", "/api/admin/accounts/carol/contacts", "").body);
+    expect(after_update["contacts"][1]["alias"] == "front desk" &&
+               after_update["contacts"][1]["group_name"].empty(),
+           "empty group clears the field and keeps the alias");
+    expect(csrf_body(R"({"alias":"bad\nline","group":""})").status == 400,
+           "contact label rejects control characters");
+    expect(contacts_request("POST", "/api/admin/accounts/carol/contacts/9",
+                            R"({"alias":"x","group":""})").status == 404,
+           "label update for an unlisted device reports not found");
+
+    expect(contacts_request(
+               "DELETE", "/api/admin/accounts/carol/contacts/" +
+                             device_3.device_id + "?relation=visited",
+               "")
+               .status == 200,
+           "visited removal returns ok");
+    contacts_list = nlohmann::json::parse(
+        contacts_request("GET", "/api/admin/accounts/carol/contacts", "").body);
+    expect(contacts_list["contacts"].size() == 1 &&
+               contacts_list["contacts"][0]["device_id"] == device_1.device_id,
+           "visited removal deletes only the visited row");
+
+    expect(contacts_request(
+               "DELETE", "/api/admin/accounts/carol/contacts/" +
+                             device_1.device_id + "?relation=member",
+               "")
+               .status == 200,
+           "member removal (revoke) returns ok");
+    expect(contacts_disconnected &&
+               contacts_disconnect_target == device_1.device_id,
+           "member revocation disconnects the device");
+    expect(!db.GetAccountOfDevice(device_1.device_id).has_value(),
+           "member revocation unbinds the device");
+    expect(db.ListAccountContacts("carol").empty(),
+           "member revocation drops the member row");
+    expect(db.ListLoginAudit("carol", device_1.device_id, "device_revoked", 10, 0)
+                   .size() == 1,
+           "member revocation records the audit event");
+    expect(contacts_request(
+               "DELETE", "/api/admin/accounts/carol/contacts/" +
+                             device_1.device_id + "?relation=bogus",
+               "")
+               .status == 400,
+           "unknown relation reports invalid relation");
+    expect(contacts_request(
+               "DELETE", "/api/admin/accounts/carol/contacts/" +
+                             device_2.device_id + "?relation=member",
+               "")
+               .status == 404,
+           "revoking a device bound to another account reports not found");
   }
   std::filesystem::remove(db_path);
 

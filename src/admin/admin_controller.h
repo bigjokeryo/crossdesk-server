@@ -51,6 +51,14 @@ class AdminController {
   void SetDeviceDataCleanupCallback(std::function<void(const std::string&)> fn) {
     device_data_cleanup_ = std::move(fn);
   }
+  // Closes a device's live signaling connection. Returns false when the device
+  // has no open connection. Used when the console revokes a device: its
+  // binding, key and credentials are gone, so the session would be a ghost.
+  void SetDeviceDisconnectCallback(
+      std::function<bool(const std::string& device_id, const std::string& reason)>
+          fn) {
+    device_disconnect_ = std::move(fn);
+  }
   void InvalidateStatsCache() { stats_cache_ = nullptr; }
   void SetNotificationService(NotificationService* notifications) {
     notifications_ = notifications;
@@ -95,6 +103,7 @@ class AdminController {
   DeviceDBManager* db_ = nullptr;
   std::function<void(const std::string&, nlohmann::json)> send_to_user_;
   std::function<void(const std::string&)> device_data_cleanup_;
+  std::function<bool(const std::string&, const std::string&)> device_disconnect_;
   NotificationService* notifications_ = nullptr;
   SessionRecovery* recovery_ = nullptr;
   std::shared_ptr<DeviceAuthLimiter> auth_limiter_;

@@ -46,12 +46,29 @@ std::string ResourceQuery(const std::string& resource) {
   return query_pos == std::string::npos ? "" : resource.substr(query_pos + 1);
 }
 
+bool ValidAccountUsername(const std::string& username);
+
 bool IsAdminPagePath(std::string path) {
   if (!path.empty() && path.back() == '/') path.pop_back();
-  return path == "/admin" || path == "/admin/overview" ||
-         path == "/admin/data" || path == "/admin/about" ||
-         path == "/admin/announcements" || path == "/admin/risk" ||
-         path == "/admin/accounts";
+  if (path == "/admin" || path == "/admin/overview" ||
+      path == "/admin/data" || path == "/admin/about" ||
+      path == "/admin/announcements" || path == "/admin/risk" ||
+      path == "/admin/accounts")
+    return true;
+  // Sub-page opened from the accounts list: the address book of one account.
+  // Account usernames are the same set the accounts API accepts.
+  const std::string kAccountsPrefix = "/admin/accounts/";
+  const std::string kContactsSuffix = "/contacts";
+  if (path.rfind(kAccountsPrefix, 0) == 0 &&
+      path.size() >= kAccountsPrefix.size() + kContactsSuffix.size() + 1) {
+    const std::string username =
+        path.substr(kAccountsPrefix.size(),
+                    path.size() - kAccountsPrefix.size() - kContactsSuffix.size());
+    return path.compare(path.size() - kContactsSuffix.size(),
+                        kContactsSuffix.size(), kContactsSuffix) == 0 &&
+           ValidAccountUsername(username);
+  }
+  return false;
 }
 
 // Server-side account credentials. Usernames are normalized to lowercase
@@ -66,6 +83,17 @@ bool ValidAccountUsername(const std::string& username) {
 
 bool ValidAccountPassword(const std::string& password) {
   return PasswordPolicy::ValidAccountPassword(password);
+}
+
+// Same rule as the client contact protocol in signal_negotiation.cpp: the
+// alias/group is rendered by clients and by this console, so anything that
+// could break a line or a JSON consumer is rejected at the boundary.
+bool ValidContactLabel(const std::string& value) {
+  if (value.size() > 32) return false;
+  for (unsigned char c : value) {
+    if (c < 0x20 || c == 0x7f) return false;
+  }
+  return true;
 }
 
 int HexValue(char ch) {
@@ -588,13 +616,48 @@ AdminHttpResponse AdminController::HandleAccounts(
     const int count = db_->CountAccounts();
     json accounts = json::array();
     for (const auto& info : db_->ListAccounts()) {
+      // The list shows a count and links into the per-account address book;
+      // device ids stay out of the console's account payload entirely.
       accounts.push_back({{"username", info.username},
                           {"created_at", info.created_at},
-                          {"devices", info.device_ids},
+                          {"device_count", info.device_ids.size()},
                           {"password_revealable",
                            db_->AccountPasswordRevealable(info.username)}});
     }
     return JsonResponse(200, {{"enabled", count > 0}, {"accounts", accounts}});
+  }
+
+  // GET /api/admin/accounts/<name>/contacts -> the account address book:
+  // bound devices (member) plus visited devices, with alias/group edits and
+  // online state for the console's contact management page.
+  constexpr char kContactsPrefix[] = "/api/admin/accounts/";
+  constexpr char kContactsSuffix[] = "/contacts";
+  if (request.method == "GET" && path.rfind(kContactsPrefix, 0) == 0 &&
+      path.size() > std::string(kContactsPrefix).size() +
+                         std::string(kContactsSuffix).size() &&
+      path.compare(path.size() - std::string(kContactsSuffix).size(),
+                   std::string(kContactsSuffix).size(),
+                   kContactsSuffix) == 0) {
+    const std::string username = path.substr(
+        std::string(kContactsPrefix).size(),
+        path.size() - std::string(kContactsPrefix).size() -
+            std::string(kContactsSuffix).size());
+    if (!ValidAccountUsername(username)) return ErrorResponse(400, "invalid_account");
+    if (!db_->AccountExists(username)) return ErrorResponse(404, "account_not_found");
+    json contacts = json::array();
+    for (const auto& contact : db_->ListAccountContacts(username)) {
+      contacts.push_back({
+          {"device_id", contact.device_id},
+          {"relation", contact.relation},
+          {"first_seen_at", contact.first_seen_at},
+          {"last_connected_at", contact.last_connected_at},
+          {"alias", contact.alias},
+          {"group_name", contact.group_name},
+          {"online", presence_ && presence_->IsOnline(contact.device_id)},
+      });
+    }
+    return JsonResponse(200, {{"ok", true}, {"username", username},
+                              {"contacts", contacts}});
   }
 
   if (request.method != "POST" && request.method != "DELETE")
@@ -627,6 +690,61 @@ AdminHttpResponse AdminController::HandleAccounts(
   }
 
   if (path.rfind(kPrefix, 0) != 0) return ErrorResponse(404, "not_found");
+
+  // ---- Address book routes (see the GET route above for the listing) -------
+  // POST /api/admin/accounts/<name>/contacts/<device_id>  {alias, group}
+  // Empty values clear the field; both follow the client's ValidContactLabel
+  // rule (<= 32 bytes, no control characters). Other POST shapes (create /
+  // password) are handled further below.
+  {
+    constexpr char kMarker[] = "/contacts/";
+    const size_t marker_pos =
+        path.find(kMarker, std::string(kPrefix).size());
+    if (request.method == "POST" && marker_pos != std::string::npos) {
+      const std::string username = path.substr(
+          std::string(kPrefix).size(),
+          marker_pos - std::string(kPrefix).size());
+      const std::string device_id = path.substr(marker_pos + std::string(kMarker).size());
+      if (!ValidAccountUsername(username) || device_id.empty() ||
+          device_id.find('/') != std::string::npos || device_id.size() > 128 ||
+          device_id.find('\0') != std::string::npos)
+        return ErrorResponse(400, "invalid_account");
+      if (request.content_type != "application/json" &&
+          request.content_type != "application/json; charset=utf-8")
+        return ErrorResponse(415, "json_required");
+      if (request.body.size() > 2048) return ErrorResponse(413, "request_too_large");
+      const auto body = json::parse(request.body, nullptr, false);
+      if (!body.is_object() || !body.contains("alias") ||
+          !body["alias"].is_string() || !body.contains("group") ||
+          !body["group"].is_string())
+        return ErrorResponse(400, "invalid_json");
+      const auto alias = body["alias"].get<std::string>();
+      const auto group = body["group"].get<std::string>();
+      if (!ValidContactLabel(alias) || !ValidContactLabel(group))
+        return ErrorResponse(400, "invalid_contact_label");
+      if (!db_->AccountExists(username)) return ErrorResponse(404, "account_not_found");
+      // UpdateAccountContact clears empty values, so merge with the current
+      // row the same way the client's update_contact does: each edit touches
+      // one field while the other is carried through unchanged. The device is
+      // in the book only if a row was found; UpdateAccountContact reports an
+      // unknown row below.
+      std::string current_alias, current_group;
+      for (const auto& contact : db_->ListAccountContacts(username)) {
+        if (contact.device_id == device_id) {
+          current_alias = contact.alias;
+          current_group = contact.group_name;
+          break;
+        }
+      }
+      if (!db_->UpdateAccountContact(username, device_id,
+                                     alias.empty() ? current_alias : alias,
+                                     group.empty() ? current_group : group))
+        return ErrorResponse(404, "contact_not_found");
+      LOG_INFO("Admin [{}] updated contact [{}] of account [{}]",
+               auth_->Username(), device_id, username);
+      return JsonResponse(200, {{"ok", true}});
+    }
+  }
 
   // POST /api/admin/accounts/<name>/password/reveal -> the stored password
   constexpr char kRevealSuffix[] = "/password/reveal";
@@ -673,6 +791,54 @@ AdminHttpResponse AdminController::HandleAccounts(
   }
 
   if (request.method == "DELETE") {
+    // DELETE /api/admin/accounts/<name>/contacts/<device_id>?relation=member|visited
+    // member = full revoke of a bound device (binding, login key, reconnect
+    // credential, captcha ticket, live connection); visited = row deletion.
+    const std::string marker = "/contacts/";
+    const size_t marker_pos = path.find(marker, std::string(kPrefix).size());
+    if (marker_pos != std::string::npos) {
+      const std::string username = path.substr(
+          std::string(kPrefix).size(), marker_pos - std::string(kPrefix).size());
+      const std::string device_id = path.substr(marker_pos + marker.size());
+      if (!ValidAccountUsername(username) || device_id.empty() ||
+          device_id.find('/') != std::string::npos || device_id.size() > 128 ||
+          device_id.find('\0') != std::string::npos)
+        return ErrorResponse(400, "invalid_account");
+      // Relation arrives as a query parameter: ResourcePath strips it, so
+      // read it straight from the raw resource.
+      const std::string query = ResourceQuery(request.resource);
+      const std::string relation =
+          query == "relation=member" || query == "relation=visited"
+              ? query.substr(std::string("relation=").size())
+              : "";
+      if (relation.empty()) return ErrorResponse(400, "invalid_relation");
+      if (!db_->AccountExists(username)) return ErrorResponse(404, "account_not_found");
+      if (relation == "member") {
+        // Mirrors the client's revoke_device: one logical deletion, otherwise
+        // the device keeps a path back in.
+        if (db_->GetAccountOfDevice(device_id) != username)
+          return ErrorResponse(404, "contact_not_found");
+        const bool unbound = db_->UnbindAccountDevice(device_id);
+        const bool key_cleared = db_->ClearLoginPublicKey(device_id);
+        db_->RevokeReconnectCredential(device_id);
+        db_->DeleteDeviceLoginTicket(device_id);
+        if (!unbound || !key_cleared) return ErrorResponse(500, "revoke_failed");
+        db_->RecordLoginAudit(username, device_id, "device_revoked", "", "",
+                              "by=admin:" + auth_->Username());
+        LOG_INFO("Admin [{}] revoked device [{}] of account [{}]",
+                 auth_->Username(), device_id, username);
+        // A revoked device must not keep a live connection: its binding, key,
+        // credential and ticket are gone, so the session is a ghost.
+        if (device_disconnect_)
+          device_disconnect_(device_id, "Device revoked");
+      } else {
+        if (!db_->DeleteAccountContact(username, device_id))
+          return ErrorResponse(404, "contact_not_found");
+        LOG_INFO("Admin [{}] removed visited device [{}] from account [{}]",
+                 auth_->Username(), device_id, username);
+      }
+      return JsonResponse(200, {{"ok", true}});
+    }
     const std::string username = path.substr(std::string(kPrefix).size());
     if (username.empty() || username.find('/') != std::string::npos ||
         !ValidAccountUsername(username))

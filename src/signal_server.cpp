@@ -350,6 +350,16 @@ SignalServer::SignalServer(uint16_t port, std::string certs_dir,
   admin_controller_->SetDeviceDataCleanupCallback([this](const std::string& id) {
     signal_negotiation_->ForgetPasswordChangeResults(id);
   });
+  // Console-side revocation drops the device's live connection exactly like
+  // the client's revoke_device flow does.
+  admin_controller_->SetDeviceDisconnectCallback(
+      [this](const std::string& device_id, const std::string& reason) {
+        const auto hdl = transmission_manager_->GetWsHandle(device_id);
+        if (hdl.expired()) return false;
+        CloseConnection(hdl, reason.c_str(),
+                        websocketpp::close::status::normal);
+        return true;
+      });
   admin_read_controller_ = std::make_unique<AdminController>(
       admin_auth_.get(), presence_manager_.get(), transmission_manager_,
       admin_read_db_.get(), nullptr, std::chrono::milliseconds(1000));
