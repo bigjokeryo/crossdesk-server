@@ -816,21 +816,29 @@ AdminHttpResponse AdminController::HandleAccounts(
       if (relation == "member") {
         // Mirrors the client's revoke_device: one logical deletion, otherwise
         // the device keeps a path back in.
-        if (db_->GetAccountOfDevice(device_id) != username)
+        if (db_->GetAccountOfDevice(device_id) == username) {
+          const bool unbound = db_->UnbindAccountDevice(device_id);
+          const bool key_cleared = db_->ClearLoginPublicKey(device_id);
+          db_->RevokeReconnectCredential(device_id);
+          db_->DeleteDeviceLoginTicket(device_id);
+          if (!unbound || !key_cleared) return ErrorResponse(500, "revoke_failed");
+          db_->RecordLoginAudit(username, device_id, "device_revoked", "", "",
+                                "by=admin:" + auth_->Username());
+          LOG_INFO("Admin [{}] revoked device [{}] of account [{}]",
+                   auth_->Username(), device_id, username);
+          // A revoked device must not keep a live connection: its binding, key,
+          // credential and ticket are gone, so the session is a ghost.
+          if (device_disconnect_)
+            device_disconnect_(device_id, "Device revoked");
+        } else if (db_->DeleteAccountContact(username, device_id)) {
+          // A stale member row from an earlier revocation (unbind now removes
+          // these, but old rows can survive): drop the record, touch nothing
+          // else. The device belongs to another account or none.
+          LOG_INFO("Admin [{}] removed stale contact [{}] of account [{}]",
+                   auth_->Username(), device_id, username);
+        } else {
           return ErrorResponse(404, "contact_not_found");
-        const bool unbound = db_->UnbindAccountDevice(device_id);
-        const bool key_cleared = db_->ClearLoginPublicKey(device_id);
-        db_->RevokeReconnectCredential(device_id);
-        db_->DeleteDeviceLoginTicket(device_id);
-        if (!unbound || !key_cleared) return ErrorResponse(500, "revoke_failed");
-        db_->RecordLoginAudit(username, device_id, "device_revoked", "", "",
-                              "by=admin:" + auth_->Username());
-        LOG_INFO("Admin [{}] revoked device [{}] of account [{}]",
-                 auth_->Username(), device_id, username);
-        // A revoked device must not keep a live connection: its binding, key,
-        // credential and ticket are gone, so the session is a ghost.
-        if (device_disconnect_)
-          device_disconnect_(device_id, "Device revoked");
+        }
       } else {
         if (!db_->DeleteAccountContact(username, device_id))
           return ErrorResponse(404, "contact_not_found");

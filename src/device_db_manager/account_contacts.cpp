@@ -207,11 +207,17 @@ bool DeviceDBManager::DeleteAccountContact(
     return false;
   }
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);
-  // Only the visited row is removable per device: a member row is owned by the
-  // account binding and disappears only when the device is unbound.
+  // A visited row is always removable. A member row mirrors the binding and is
+  // normally removed by UnbindAccountDevice, but rows can survive from earlier
+  // revocations (before the unbind also cleared them), so a member row whose
+  // device is no longer bound to this account is removable too. A member row
+  // of a still-bound device is not: revoking the device owns it.
   auto stmt = Prepare(db_,
       "DELETE FROM account_contacts WHERE account_username=? AND device_id=? "
-      "AND relation='visited';");
+      "AND (relation='visited' OR NOT EXISTS ("
+      "SELECT 1 FROM account_devices WHERE "
+      "account_devices.account_username=account_contacts.account_username AND "
+      "account_devices.device_id=account_contacts.device_id));");
   if (!stmt) return false;
   Bind(stmt, 1, account_username);
   Bind(stmt, 2, NormalizedDeviceId(device_id));

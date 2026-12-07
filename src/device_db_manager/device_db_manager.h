@@ -299,8 +299,11 @@ class DeviceDBManager {
   bool BindAccountDevice(const std::string& device_id,
                          const std::string& username);
   bool UnbindAccountDevice(const std::string& device_id);
-  // DeleteAccount (above) also unbinds the account's devices. A device removed
-  // from the database drops its binding through a trigger.
+  // Unbinding also removes the device's member contact rows in every account:
+  // a member row mirrors the binding, so the two are removed as one logical
+  // step. Visited rows survive as history. DeleteAccount (above) also unbinds
+  // the account's devices. A device removed from the database drops its
+  // binding through a trigger.
 
   // ---- Address book (account contacts) --------------------------------------
   // member: the account's own bound devices. visited: devices this account's
@@ -317,8 +320,11 @@ class DeviceDBManager {
                             const std::string& device_id,
                             const std::string& alias,
                             const std::string& group_name);
-  // Removes this account's visited row for one device. Member rows never go
-  // through here: unbinding the device (revoke) owns those.
+  // Removes this account's row for one device. Member rows of still-bound
+  // devices never go through here: unbinding the device (revoke) owns those.
+  // A stale member row whose device is no longer bound to this account is
+  // removable, so the address book can shed records left by earlier
+  // revocations.
   bool DeleteAccountContact(const std::string& account_username,
                             const std::string& device_id);
   // Drops visited rows whose device has been silent for retention_days.

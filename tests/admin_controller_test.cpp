@@ -619,6 +619,31 @@ int main() {
                "")
                .status == 404,
            "revoking a device bound to another account reports not found");
+    // A stale member row from an earlier revocation: device_2 belongs to dave,
+    // but carol still lists it as a member. Dropping the record is allowed and
+    // must not touch dave's binding.
+    expect(db.UpsertAccountContact("carol", device_2.device_id, "member", 0),
+           "stale member row seeded");
+    contacts_disconnected = false;
+    contacts_disconnect_target.clear();
+    expect(contacts_request(
+               "DELETE", "/api/admin/accounts/carol/contacts/" +
+                             device_2.device_id + "?relation=member",
+               "")
+               .status == 200,
+           "stale member row removal returns ok");
+    expect(!contacts_disconnected,
+           "stale member removal does not disconnect the device");
+    expect(db.GetAccountOfDevice(device_2.device_id).value_or("") == "dave",
+           "stale member removal keeps the other binding");
+    expect(db.ListAccountContacts("carol").empty(),
+           "stale member row removal clears the row");
+    expect(contacts_request(
+               "DELETE", "/api/admin/accounts/carol/contacts/" +
+                             device_2.device_id + "?relation=member",
+               "")
+               .status == 404,
+           "member removal without any row reports not found");
   }
   std::filesystem::remove(db_path);
 

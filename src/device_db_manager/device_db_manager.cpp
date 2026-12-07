@@ -2675,7 +2675,21 @@ bool DeviceDBManager::UnbindAccountDevice(const std::string& device_id) {
   sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
   const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
-  return ok;
+  if (!ok) return false;
+  // Member contact rows mirror the binding: removing the binding removes them
+  // in the same logical step (revocation, password rotation). Visited rows
+  // survive as history. Without this, unbound devices leave stale member rows
+  // that the address book would report alongside the live bindings.
+  sqlite3_stmt* contacts = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "DELETE FROM account_contacts WHERE device_id = ? AND "
+                         "relation = 'member';",
+                         -1, &contacts, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(contacts, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(contacts);
+    sqlite3_finalize(contacts);
+  }
+  return true;
 }
 
 // Both ends of a remote control session land in each other's address book as

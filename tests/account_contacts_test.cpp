@@ -180,6 +180,39 @@ int main() {
            "deleting the same contact twice fails");
     expect(!f.db->DeleteAccountContact("bob", "200000001"),
            "another account cannot delete the row");
+    // A stale member row whose device is no longer bound is removable: it is
+    // a leftover record, not a live binding.
+    expect(f.db->UnbindAccountDevice("100000001"),
+           "unbind succeeds for the stale-row case");
+    expect(f.db->UpsertAccountContact("alice", "100000001", "member", 0),
+           "stale orphan member row recreated");
+    expect(f.db->DeleteAccountContact("alice", "100000001"),
+           "an unbound member row is removable");
+    expect(f.db->ListAccountContacts("alice").empty(),
+           "no contact rows survive the unbound delete");
+  }
+
+  // ---- Unbind removes member rows -----------------------------------------
+  {
+    Fixture f;
+    expect(f.db->CreateAccount("alice", "password-alice-1"),
+           "unbind fixture account exists");
+    expect(f.db->CreateAccount("bob", "password-bob-1"),
+           "unbind fixture second account exists");
+    f.Credential("100000001");
+    f.Credential("200000001");
+    expect(f.db->BindAccountDevice("100000001", "alice"),
+           "unbind fixture device is bound");
+    expect(f.db->UpsertAccountContact("alice", "100000001", "member", Now()),
+           "unbind fixture member row exists");
+    expect(f.db->UpsertAccountContact("bob", "100000001", "visited", Now()),
+           "unbind fixture visited row in another account");
+    expect(f.db->UnbindAccountDevice("100000001"),
+           "unbind succeeds");
+    expect(f.db->ListAccountContacts("alice").empty(),
+           "unbinding removes the member row");
+    expect(f.db->ListAccountContacts("bob").size() == 1,
+           "visited rows survive the unbind");
   }
 
   // ---- Login audit --------------------------------------------------------
